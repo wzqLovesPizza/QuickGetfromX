@@ -1,0 +1,1037 @@
+// ==UserScript==
+// @name         X · 视频一键下载（简易）
+// @namespace    local/x-video-dl
+// @version      1.6.0
+// @description  在 X (Twitter) 网页视频左上角注入下载按钮，自动抓取最高码率 mp4
+// @match        https://x.com/*
+// @match        https://twitter.com/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_setClipboard
+// @grant        unsafeWindow
+// @connect      video.twimg.com
+// @connect      *.twimg.com
+// @connect      cdn.syndication.twimg.com
+// @run-at       document-start
+// @noframes
+// ==/UserScript==
+
+/*
+ * 思路
+ * ----
+ * X 播放器用 MSE，<video src> 是 blob:，右键存不下来。
+ * 真实地址在 video_info.variants 里（mp4 各码率 + m3u8）。取地址有三条路：
+ *
+ *   1) hook fetch/XHR，递归扫响应 JSON —— 时间线滚动时最有效
+ *   2) 首屏 HTML / 内嵌 script 里扫 video.twimg.com 链接 —— 详情页直开时最有效
+ *   3) syndication 接口兜底 —— 前两条都没拿到时
+ *
+ * 下载走 GM_xmlhttpRequest（blob）绕开 CORS。
+ * 调试：控制台执行 localStorage.xvdDebug = '1' 再刷新，会打印 [XVD] 日志。
+ */
+
+(function () {
+  'use strict';
+
+  const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  let DEBUG = false;
+  try { DEBUG = localStorage.getItem('xvdDebug') === '1'; } catch (_) {}
+  const log = (...a) => { if (DEBUG) console.log('[XVD]', ...a); };
+
+  const byTweet = new Map(); // tweetId -> [ variants[], ... ]  一条推文可有多段视频
+  const stats = { payloads: 0, hits: 0 };
+  const sigOf = (vs) => vs.map((v) => v.url).sort().join('|');
+
+  /* ================= 取地址：路径 1，hook API ================= */
+
+  function looksLikeTweet(n) {
+    if (!n || typeof n !== 'object') return false;
+    if (n.__typename === 'Tweet') return true;
+    return typeof n.rest_id === 'string' && n.legacy && typeof n.legacy === 'object' &&
+      (n.legacy.extended_entities !== undefined || n.legacy.full_text !== undefined);
+  }
+
+  function walk(node, ctx, budget) {
+    if (!node || typeof node !== 'object') return;
+    if (budget.left-- <= 0) return;
+
+    let cur = ctx;
+    if (looksLikeTweet(node)) cur = String(node.rest_id);
+
+    const vi = node.video_info;
+    if (vi && Array.isArray(vi.variants) && vi.variants.length) {
+      stats.hits++;
+      if (cur) {
+        const sig = sigOf(vi.variants);
+        const list = byTweet.get(cur) || [];
+        // 同一条推文会在时间线、详情页、刷新里重复出现，按 variant 集合去重
+        if (!list.some((g) => sigOf(g) === sig)) list.push(vi.variants);
+        byTweet.set(cur, list);
+      }
+    }
+
+    for (const k in node) {
+      const v = node[k];
+      if (v && typeof v === 'object') walk(v, cur, budget);
+    }
+  }
+
+  function scanPayload(text) {
+    if (!text || text.length < 200) return;
+    if (text.indexOf('video_info') === -1) return; // 绝大多数响应没有视频，直接跳过
+    let data;
+    try { data = JSON.parse(text); } catch (_) { return; }
+    stats.payloads++;
+    walk(data, null, { left: 200000 });
+  }
+
+  try {
+    const rawFetch = W.fetch;
+    if (typeof rawFetch === 'function') {
+      W.fetch = function (...args) {
+        const p = rawFetch.apply(this, args);
+        try {
+          p.then((res) => {
+            const ct = (res.headers && res.headers.get('content-type')) || '';
+            if (ct.indexOf('json') === -1) return;
+            const copy = res.clone();
+            copy.text().then(scanPayload).catch(() => {});
+          }).catch(() => {});
+        } catch (_) {}
+        return p;
+      };
+    }
+  } catch (e) { log('fetch hook failed', e); }
+
+  try {
+    const XO = W.XMLHttpRequest;
+    if (XO && XO.prototype) {
+      const rawOpen = XO.prototype.open;
+      const rawSend = XO.prototype.send;
+      XO.prototype.open = function (m, u, ...rest) {
+        this.__xvdUrl = u;
+        return rawOpen.call(this, m, u, ...rest);
+      };
+      XO.prototype.send = function (...args) {
+        this.addEventListener('load', () => {
+          try {
+            if (this.responseType && this.responseType !== 'text' && this.responseType !== 'json') return;
+            const u = String(this.__xvdUrl || '');
+            if (u.indexOf('graphql') === -1 && u.indexOf('/i/api/') === -1) return;
+            scanPayload(this.responseType === 'json' ? JSON.stringify(this.response) : this.responseText);
+          } catch (_) {}
+        });
+        return rawSend.apply(this, args);
+      };
+    }
+  } catch (e) { log('xhr hook failed', e); }
+
+  /* ================= 取地址：路径 2/3，HTML 与 syndication 兜底 ================= */
+
+  function fromRawText(text) {
+    if (!text) return [];
+    const s = text.replace(/\\\//g, '/'); // JSON 里斜杠常被转义
+    if (s.indexOf('video.twimg.com') === -1) return [];
+    const urls = new Set();
+    const re = /https:\/\/video\.twimg\.com\/[^\s"'\\<>()]+/g;
+    let m;
+    while ((m = re.exec(s))) {
+      const u = m[0].replace(/&amp;/g, '&');
+      if (/\.mp4(\?|$)/.test(u) || /\.m3u8(\?|$)/.test(u)) urls.add(u);
+    }
+    return [...urls];
+  }
+
+  function scoreOf(url) {
+    const m = url.match(/(\d{2,4})x(\d{2,4})/);
+    return m ? Number(m[1]) * Number(m[2]) : 0;
+  }
+
+  function variantsFromUrls(urls) {
+    return urls.map((u) => ({
+      url: u,
+      content_type: /\.m3u8/.test(u) ? 'application/x-mpegURL' : 'video/mp4',
+    }));
+  }
+
+  // 首屏内嵌的 script 里可能就带着整条推文的 JSON
+  function scanInlineScripts() {
+    const scripts = document.querySelectorAll('script:not([src])');
+    for (const sc of scripts) {
+      const t = sc.textContent;
+      if (!t || t.length < 500 || t.indexOf('video_info') === -1) continue;
+      const a = t.indexOf('{');
+      const b = t.lastIndexOf('}');
+      if (a >= 0 && b > a) scanPayload(t.slice(a, b + 1));
+    }
+  }
+
+  async function viaHtml(tweetId) {
+    const urls = [
+      location.origin + '/i/status/' + tweetId,
+      'https://x.com/i/status/' + tweetId,
+    ];
+    for (const u of urls) {
+      try {
+        const res = await fetch(u, { credentials: 'include', headers: { Accept: 'text/html' } });
+        if (!res.ok) continue;
+        const html = await res.text();
+        const got = fromRawText(html);
+        if (got.length) return variantsFromUrls(got);
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function syndToken(id) {
+    return ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
+  }
+
+  function viaSyndication(tweetId) {
+    return new Promise((resolve) => {
+      const url = 'https://cdn.syndication.twimg.com/tweet-result?id=' + tweetId +
+        '&lang=en&token=' + syndToken(tweetId);
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url,
+        timeout: 15000,
+        onload: (r) => {
+          if (r.status !== 200 || !r.responseText) return resolve(null);
+          try {
+            const d = JSON.parse(r.responseText);
+            const all = [];
+            const push = (m) => {
+              if (m && m.video_info && Array.isArray(m.video_info.variants)) all.push(...m.video_info.variants);
+            };
+            (d.mediaDetails || []).forEach(push);
+            push(d.video ? { video_info: d.video } : null);
+            resolve(all.length ? all : null);
+          } catch (_) { resolve(null); }
+        },
+        onerror: () => resolve(null),
+        ontimeout: () => resolve(null),
+      });
+    });
+  }
+
+  /* ================= DOM 辅助 ================= */
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function tweetIdOf(el) {
+    const art = el.closest('article');
+    if (art) {
+      const t = art.querySelector('a[href*="/status/"] time');
+      const href = t ? t.closest('a').getAttribute('href') : null;
+      const m = href && href.match(/\/status\/(\d+)/);
+      if (m) return m[1];
+      for (const link of art.querySelectorAll('a[href*="/status/"]')) {
+        const mm = (link.getAttribute('href') || '').match(/\/status\/(\d+)/);
+        if (mm) return mm[1];
+      }
+    }
+    const fromUrl = (location.pathname || '').match(/\/status\/(\d+)/);
+    return fromUrl ? fromUrl[1] : null;
+  }
+
+  function handleOf(el) {
+    const art = el.closest('article');
+    if (!art) return '';
+    const nameBox = art.querySelector('[data-testid="User-Name"]');
+    const a = nameBox && nameBox.querySelector('a[href^="/"]');
+    if (!a) return '';
+    const seg = (a.getAttribute('href') || '').split('/').filter(Boolean)[0] || '';
+    return seg.replace(/[^\w.-]/g, '') || '';
+  }
+
+  const isMp4 = (v) => /\.mp4(\?|$)/.test(v.url) || v.content_type === 'video/mp4';
+  const isHls = (v) => /\.m3u8/.test(v.url);
+
+  function pickBest(variants) {
+    const mp4 = variants.filter(isMp4)
+      .map((v) => ({ url: v.url, score: v.bitrate || scoreOf(v.url) }))
+      .sort((a, b) => b.score - a.score);
+    if (mp4.length) return { kind: 'mp4', url: mp4[0].url };
+    const hls = variants.find(isHls);
+    if (hls) return { kind: 'hls', url: hls.url };
+    return null;
+  }
+
+  async function resolveGroups(tweetId, btn) {
+    // 1) API 钩子（最多等 4 秒）
+    for (let i = 0; i < 20; i++) {
+      const got = byTweet.get(tweetId);
+      if (got && got.length) return got;
+      await sleep(200);
+    }
+    // 2) 内嵌 script
+    scanInlineScripts();
+    if (byTweet.get(tweetId)) return byTweet.get(tweetId);
+    // 3) syndication 接口：3KB JSON，带真实 bitrate，最轻
+    btn.textContent = 'SYN';
+    const synVariants = await viaSyndication(tweetId);
+    if (synVariants) {
+      byTweet.set(tweetId, [synVariants]);
+      return byTweet.get(tweetId);
+    }
+    // 4) 重新抓一次详情页 HTML（127KB 左右，正则兜底）
+    btn.textContent = 'HTML';
+    const htmlVariants = await viaHtml(tweetId);
+    if (htmlVariants) {
+      byTweet.set(tweetId, [htmlVariants]);
+      return byTweet.get(tweetId);
+    }
+    return null;
+  }
+
+  /* ================= 提示条 ================= */
+
+  let toastEl = null;
+  function toast(msg, ms = 4000) {
+    if (!toastEl) {
+      toastEl = document.createElement('div');
+      toastEl.style.cssText = [
+        'position:fixed', 'left:50%', 'bottom:36px', 'transform:translateX(-50%)',
+        'background:rgba(15,20,25,.95)', 'color:#fff', 'font:13px/1.6 system-ui,sans-serif',
+        'padding:10px 16px', 'border-radius:10px', 'z-index:2147483647',
+        'max-width:76vw', 'box-shadow:0 6px 24px rgba(0,0,0,.35)',
+        'pointer-events:none', 'white-space:pre-wrap', 'text-align:center',
+      ].join(';');
+      document.body.appendChild(toastEl);
+    }
+    toastEl.textContent = msg;
+    toastEl.style.display = 'block';
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => { toastEl.style.display = 'none'; }, ms);
+  }
+
+  /* ================= 下载 ================= */
+
+  // 超过这个体积改走流式写盘（整块 Blob 扛不住）
+  const STREAM_MIN = 48 * 1024 * 1024;
+
+  function saveBlob(blob, filename) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 20000);
+  }
+
+  async function headSize(url) {
+    try {
+      const r = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+      if (!r.ok) return null;
+      const len = Number(r.headers.get('content-length') || 0);
+      return {
+        size: len || 0,
+        ranges: /bytes/i.test(r.headers.get('accept-ranges') || ''),
+      };
+    } catch (_) { return null; }
+  }
+
+  function pickerFn() {
+    const f = (W && W.showSaveFilePicker) || window.showSaveFilePicker;
+    return typeof f === 'function' ? f : null;
+  }
+
+  /**
+   * 写入指定文件句柄：边读边写盘，不攒内存；文件已有内容则从末尾续传。
+   */
+  async function saveToHandle(handle, url, btn, meta) {
+    const existing = await handle.getFile();
+    let start = existing.size || 0;
+    const total = (meta && meta.size) || 0;
+
+    if (total && start > total) start = 0;           // 选错文件了
+    if (total && start === total) { toast('这个文件已经下完了'); return; }
+
+    const headers = {};
+    if (start > 0) headers.Range = 'bytes=' + start + '-';
+
+    const res = await fetch(url, { headers, cache: 'no-store' });
+    if (!res.ok) {
+      toast('下载失败：HTTP ' + res.status);
+      return;
+    }
+    let append = start > 0 && res.status === 206;   // 服务端不理 Range 就只能重下
+    if (!append) start = 0;
+
+    if (!res.body) {
+      toast('这个浏览器的 fetch 不支持流式读取\n改用 x_dl.py 或 curl -C - 下载', 6000);
+      return;
+    }
+
+    const lenHeader = Number(res.headers.get('content-length') || 0);
+    const grand = total || (start + lenHeader) || 0;
+
+    const writable = await handle.createWritable(append ? { keepExistingData: true } : undefined);
+    if (append) await writable.seek(start);
+
+    const reader = res.body.getReader();
+    let written = 0;
+    let failed = null;
+
+    // 攒够 4MB 再落盘一次；逐块写太碎，大文件会明显变慢
+    const FLUSH = 4 * 1024 * 1024;
+    let buf = [];
+    let bufSize = 0;
+    const flush = async () => {
+      if (!bufSize) return;
+      const chunk = new Uint8Array(bufSize);
+      let off = 0;
+      for (const b of buf) { chunk.set(b, off); off += b.byteLength; }
+      buf = [];
+      bufSize = 0;
+      await writable.write(chunk);
+    };
+
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf.push(value);
+        bufSize += value.byteLength;
+        written += value.byteLength;
+        if (bufSize >= FLUSH) await flush();
+        const got = start + written;
+        btn.textContent = grand
+          ? Math.round((got / grand) * 100) + '%'
+          : (got / 1048576).toFixed(0) + 'M';
+      }
+      await flush();
+    } catch (err) {
+      failed = err;
+      try { await flush(); } catch (_) {}
+    }
+
+    // 关键：无论成功失败都 close() 提交已写入的部分，这样下次能接着下。
+    // abort() 会丢弃写入，那样续传就白费了。
+    try { await writable.close(); } catch (_) { try { await writable.abort(); } catch (__) {} }
+
+    const fin = await handle.getFile();
+    const sizeMb = (fin.size / 1048576).toFixed(1);
+
+    if (!failed && grand && fin.size < grand) {
+      btn.textContent = '✕';
+      toast('下载中断，但已保存 ' + sizeMb + ' MB\n再点一次会从断点续传', 8000);
+      return;
+    }
+    if (failed) {
+      btn.textContent = '✕';
+      const why = (failed && failed.name) || '读取中断';
+      toast('下载中断（' + why + '），已保留 ' + sizeMb + ' MB\n再点一次会从断点续传', 8000);
+      return;
+    }
+
+    btn.textContent = '✓';
+    setTimeout(() => { if (btn.textContent === '✓') btn.textContent = '⬇'; }, 2500);
+  }
+
+  /* ---------- 保存位置设置（记住一个文件夹，避免每次都问 / 都往 C 盘跑） ---------- */
+
+  function idbOpen() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('xvd-store', 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains('kv')) req.result.createObjectStore('kv');
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function kvGet(key) {
+    try {
+      const db = await idbOpen();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction('kv', 'readonly').objectStore('kv').get(key);
+        tx.onsuccess = () => resolve(tx.result || null);
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (_) { return null; }
+  }
+
+  async function kvSet(key, val) {
+    try {
+      const db = await idbOpen();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('kv', 'readwrite').objectStore('kv').put(val, key);
+        tx.onsuccess = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (_) {}
+  }
+
+  async function kvDel(key) {
+    try {
+      const db = await idbOpen();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('kv', 'readwrite').objectStore('kv').delete(key);
+        tx.onsuccess = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (_) {}
+  }
+
+  function dirPickerFn() {
+    const f = (W && W.showDirectoryPicker) || window.showDirectoryPicker;
+    return typeof f === 'function' ? f : null;
+  }
+
+  // grant=true 时才尝试重新申请权限（需要有用户手势）
+  async function getSavedDir(grant) {
+    const h = await kvGet('dir');
+    if (!h || typeof h.queryPermission !== 'function') return null;
+    let p = await h.queryPermission({ mode: 'readwrite' });
+    if (p === 'granted') return h;
+    if (grant) {
+      try { p = await h.requestPermission({ mode: 'readwrite' }); } catch (_) {}
+      if (p === 'granted') return h;
+    }
+    return null;
+  }
+
+  async function chooseDir() {
+    const pick = dirPickerFn();
+    if (!pick) { toast('这个浏览器不支持选择文件夹，请改用 Chrome / Edge', 6000); return; }
+    try {
+      const h = await pick.call(W, { mode: 'readwrite', id: 'xvd-dl' });
+      await kvSet('dir', h);
+      toast('已记住下载文件夹：' + h.name + '\n之后直接写进去，不再弹窗', 5000);
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      toast('选择文件夹失败：' + ((err && err.name) || '未知'), 5000);
+    }
+    if (diag.panel) { diag.panel.remove(); diag.panel = null; }
+    openDiag();
+  }
+
+  async function clearDir() {
+    await kvDel('dir');
+    toast('已改回浏览器默认下载目录');
+    if (diag.panel) { diag.panel.remove(); diag.panel = null; }
+    openDiag();
+  }
+
+  async function streamDownload(url, suggested, btn, meta) {
+    const pick = pickerFn();
+    if (!pick) throw new Error('no-fs-api');
+    let handle;
+    try {
+      handle = await pick.call(W, {
+        suggestedName: suggested,
+        types: [{ description: 'MP4 视频', accept: { 'video/mp4': ['.mp4'] } }],
+      });
+    } catch (err) {
+      if (err && err.name === 'AbortError') { toast('已取消'); return; }
+      throw err;
+    }
+    return saveToHandle(handle, url, btn, meta);
+  }
+
+  function safeName(n) {
+    return String(n).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 120) || 'video.mp4';
+  }
+
+  async function downloadOne(p, name, btn) {
+    const meta = p.kind === 'mp4' ? await headSize(p.url) : null;
+    const big = !!(meta && meta.size >= STREAM_MIN);
+
+    // 1) 用户指定过文件夹 → 直接写进去（任意大小，免弹窗、可续传）
+    const dir = await getSavedDir(true);
+    if (dir) {
+      try {
+        const fh = await dir.getFileHandle(safeName(name), { create: true });
+        btn.textContent = '0%';
+        return await saveToHandle(fh, p.url, btn, meta);
+      } catch (err) {
+        log('dir write failed', err);
+        toast('写入自定义文件夹失败（' + ((err && err.name) || '未知') + '）\n退回默认方式', 6000);
+      }
+    }
+
+    // 2) 大文件 → 弹保存对话框
+    if (big && pickerFn()) {
+      toast('这个视频约 ' + (meta.size / 1048576).toFixed(0) +
+        ' MB，先选保存位置\n直接写盘，中断后可续传', 5000);
+      try {
+        return await streamDownload(p.url, name, btn, meta);
+      } catch (err) {
+        log('stream failed', err);
+        const nm = (err && err.name) || '未知';
+        if (nm === 'SecurityError' || nm === 'NotAllowedError') {
+          toast('浏览器要求点击后立刻选位置\n地址已缓存，再点一次按钮即可', 6000);
+          return;
+        }
+        toast('流式下载不可用（' + nm + '），退回整块下载', 5000);
+      }
+    } else if (big) {
+      toast('文件较大，整块下载容易失败\n建议改用 x_dl.py 或 curl -C -（本浏览器不支持写盘接口）', 6000);
+    }
+
+    // 3) 小文件 → 浏览器默认下载目录
+    return gmDownload(p.url, name, btn);
+  }
+
+  function gmDownload(url, filename, btn) {
+    return new Promise((resolve) => {
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url,
+        responseType: 'blob',
+        timeout: 15 * 60 * 1000,
+        onprogress: (e) => {
+          btn.textContent = e.lengthComputable
+            ? Math.round((e.loaded / e.total) * 100) + '%'
+            : (e.loaded / 1048576).toFixed(1) + 'M';
+        },
+        onload: (r) => {
+          if (r.status >= 200 && r.status < 300 && r.response) {
+            saveBlob(r.response, filename);
+            btn.textContent = '✓';
+            btn.disabled = false;
+            setTimeout(() => { if (btn.textContent === '✓') btn.textContent = '⬇'; }, 2500);
+          } else if (r.status >= 200 && r.status < 300) {
+            // 状态码正常但内容为空 —— 整块 Blob 撑不住，内存里拼不出来
+            btn.textContent = '✕';
+            btn.disabled = false;
+            toast(
+              '下载失败：HTTP ' + r.status + ' 但内容为空\n' +
+              '这是文件太大、整块内存拼不出来，不是网络问题\n' +
+              '改用流式下载（支持写盘的浏览器）或命令行 x_dl.py',
+              9000
+            );
+            setTimeout(() => { if (btn.textContent === '✕') btn.textContent = '⬇'; }, 2500);
+          } else {
+            btn.textContent = '✕';
+            btn.disabled = false;
+            toast('下载失败：HTTP ' + r.status + ' · Alt+Shift+D 自检');
+            setTimeout(() => { if (btn.textContent === '✕') btn.textContent = '⬇'; }, 2500);
+          }
+          resolve();
+        },
+        onerror: () => {
+          btn.textContent = '✕'; btn.disabled = false;
+          toast('下载失败：网络错误\n可能是 VPN 掉了，或 CDN 没走代理 · Alt+Shift+D 自检', 6000);
+          setTimeout(() => { if (btn.textContent === '✕') btn.textContent = '⬇'; }, 2500);
+          resolve();
+        },
+        ontimeout: () => {
+          btn.textContent = '✕'; btn.disabled = false;
+          toast('下载超时，视频可能太大');
+          setTimeout(() => { if (btn.textContent === '✕') btn.textContent = '⬇'; }, 2500);
+          resolve();
+        },
+      });
+    });
+  }
+
+  async function onClick(e, btn) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = '…';
+
+    const tweetId = tweetIdOf(btn);
+    if (!tweetId) {
+      btn.textContent = '⬇';
+      btn.disabled = false;
+      toast('没找到推文 ID');
+      return;
+    }
+    log('click', tweetId, 'cached:', byTweet.size);
+
+    const groups = await resolveGroups(tweetId, btn);
+    if (!groups) {
+      btn.textContent = '⬇';
+      btn.disabled = false;
+      toast(
+        '四条路都没取到地址（hook / 内嵌数据 / syndication / HTML）\n' +
+        '已扫 ' + stats.payloads + ' 个响应，命中 ' + stats.hits + ' 个视频，缓存 ' + byTweet.size + ' 条推文\n' +
+        '按 Alt+Shift+D 打开网络自检，能看出是 VPN 挂了还是只有 CDN 不通',
+        9000
+      );
+      return;
+    }
+
+    const handle = handleOf(btn);
+    const picks = groups.map(pickBest).filter(Boolean);
+    if (!picks.length) {
+      btn.textContent = '⬇';
+      btn.disabled = false;
+      toast('解析出了链接，但没有 mp4（可能只有 m3u8）');
+      return;
+    }
+
+    // Shift + 点击：只复制直链，方便交给 curl -C - / aria2c 续传
+    if (e.shiftKey) {
+      const best = picks.find((x) => x.kind === 'mp4') || picks[0];
+      try { GM_setClipboard(best.url, 'text'); } catch (_) { try { navigator.clipboard.writeText(best.url); } catch (__) {} }
+      btn.textContent = '⬇';
+      btn.disabled = false;
+      toast('已复制直链\n可配合 curl -C - 或 aria2c -c 断点续传', 6000);
+      return;
+    }
+
+    for (let i = 0; i < picks.length; i++) {
+      const p = picks[i];
+      const suffix = picks.length > 1 ? '_' + (i + 1) : '';
+      if (p.kind === 'hls') {
+        const url = p.url;
+        try { GM_setClipboard(url, 'text'); } catch (_) { try { navigator.clipboard.writeText(url); } catch (__) {} }
+        toast('这条只有 m3u8 流（常无音轨），已复制到剪贴板\n用 x_dl.py 下载：\n' + url, 8000);
+        continue;
+      }
+      const name = (handle ? handle + '_' : '') + tweetId + suffix + '.mp4';
+      btn.textContent = '…';
+      await downloadOne(p, name, btn);
+    }
+    btn.disabled = false;
+  }
+
+  /* ================= 自检面板（Alt+Shift+D） ================= */
+
+  const diag = { panel: null, lines: [] };
+
+  function currentTweetId() {
+    const m = (location.pathname || '').match(/\/status\/(\d+)/);
+    if (m) return m[1];
+    const btn = document.querySelector('[data-xvd-btn="1"]');
+    return btn ? tweetIdOf(btn) : null;
+  }
+
+  function firstMp4Url() {
+    for (const groups of byTweet.values()) {
+      for (const vs of groups) {
+        const pick = pickBest(vs);
+        if (pick && pick.kind === 'mp4') return pick.url;
+      }
+    }
+    return null;
+  }
+
+  function gmHead(url, ms = 6000) {
+    return new Promise((resolve) => {
+      const t0 = performance.now();
+      const done = (o) => resolve(Object.assign(o, { ms: Math.round(performance.now() - t0) }));
+      GM_xmlhttpRequest({
+        method: 'HEAD',
+        url,
+        timeout: ms,
+        onload: (r) => done({ ok: true, status: r.status }),
+        onerror: () => done({ ok: false, err: '连接失败' }),
+        ontimeout: () => done({ ok: false, err: '超时' }),
+      });
+    });
+  }
+
+  function gmGet(url, ms = 8000) {
+    return new Promise((resolve) => {
+      const t0 = performance.now();
+      const done = (o) => resolve(Object.assign(o, { ms: Math.round(performance.now() - t0) }));
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url,
+        timeout: ms,
+        onload: (r) => done({ ok: true, status: r.status, text: r.responseText || '' }),
+        onerror: () => done({ ok: false, err: '连接失败' }),
+        ontimeout: () => done({ ok: false, err: '超时' }),
+      });
+    });
+  }
+
+  async function fetchTimed(url, ms = 6000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
+    const t0 = performance.now();
+    try {
+      const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store', credentials: 'include' });
+      return { ok: true, status: res.status, ms: Math.round(performance.now() - t0) };
+    } catch (e) {
+      const err = e && e.name === 'AbortError' ? '超时' : '网络错误';
+      return { ok: false, err, ms: Math.round(performance.now() - t0) };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const OK_C = '#00ba7c';
+  const BAD_C = '#f4212e';
+  const WARN_C = '#ffd400';
+
+  function paintRow(host, state, detail) {
+    const box = host.querySelector('[data-k="state"]');
+    const det = host.querySelector('[data-k="detail"]');
+    if (!box) return;
+    const map = {
+      ok: ['✓', OK_C, '通'],
+      bad: ['✕', BAD_C, '不通'],
+      warn: ['!', WARN_C, '异常'],
+      run: ['…', '#8b98a5', '测试中'],
+    };
+    const cfg = map[state] || map.run;
+    box.textContent = cfg[0];
+    box.style.color = cfg[1];
+    det.textContent = detail || cfg[2];
+    det.style.color = state === 'ok' ? '#8b98a5' : cfg[1];
+  }
+
+  function makeRow(parent, name) {
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:8px;align-items:baseline;padding:3px 0;';
+    const icon = document.createElement('span');
+    icon.style.cssText = 'width:12px;flex:0 0 12px;font-weight:700;';
+    icon.dataset.k = 'state';
+    icon.textContent = '…';
+    icon.style.color = '#8b98a5';
+    const label = document.createElement('span');
+    label.style.cssText = 'flex:0 0 96px;color:#e7e9ea;';
+    label.textContent = name;
+    const det = document.createElement('span');
+    det.style.cssText = 'flex:1;color:#8b98a5;word-break:break-all;';
+    det.dataset.k = 'detail';
+    det.textContent = '测试中';
+    row.append(icon, label, det);
+    parent.appendChild(row);
+    return row;
+  }
+
+  async function runDiag() {
+    const body = diag.panel.querySelector('[data-k="body"]');
+    const verdict = diag.panel.querySelector('[data-k="verdict"]');
+    if (!body || diag.running) return;
+    diag.running = true;
+    body.innerHTML = '';
+    diag.lines.length = 0;
+    verdict.textContent = '正在测试…';
+    verdict.style.color = '#8b98a5';
+
+    const tweetId = currentTweetId();
+    const r1 = makeRow(body, 'x.com');
+    const r2 = makeRow(body, 'video CDN');
+    const r3 = makeRow(body, 'syndication');
+    const r4 = makeRow(body, '本地状态');
+
+    const addLine = (s) => diag.lines.push(s);
+
+    // 1. 页面同源：x.com 可达性（这是"代理有没有生效"的直接证据）
+    const c1 = await fetchTimed(location.origin + '/robots.txt');
+    if (c1.ok) {
+      paintRow(r1, 'ok', `${c1.status} · ${c1.ms}ms`);
+      addLine(`x.com: OK ${c1.status} ${c1.ms}ms`);
+    } else {
+      paintRow(r1, 'bad', `${c1.err} · ${c1.ms}ms`);
+      addLine(`x.com: FAIL ${c1.err} ${c1.ms}ms`);
+    }
+
+    // 2. 视频 CDN：HEAD，只验证连通，不消耗流量
+    const cachedMp4 = firstMp4Url();
+    const vurl = cachedMp4 || 'https://video.twimg.com/';
+    const c2 = await gmHead(vurl);
+    if (c2.ok) {
+      // 403/404 也可能是"通"，但会明确标出来，避免误判成正常
+      const soft = c2.status >= 400;
+      paintRow(r2, soft ? 'warn' : 'ok', `${c2.status} · ${c2.ms}ms`);
+      addLine(`video.twimg.com: ${c2.status} ${c2.ms}ms${cachedMp4 ? '' : ' (root)'}`);
+    } else {
+      paintRow(r2, 'bad', `${c2.err} · ${c2.ms}ms`);
+      addLine(`video.twimg.com: FAIL ${c2.err} ${c2.ms}ms`);
+    }
+
+    // 3. syndication 兜底通道：200 不等于有数据，受限内容只给 tombstone
+    let synState = 'skip';
+    if (tweetId) {
+      const u = 'https://cdn.syndication.twimg.com/tweet-result?id=' + tweetId +
+        '&lang=en&token=' + syndToken(tweetId);
+      const c3 = await gmGet(u);
+      const body = c3.text || '';
+      const isTomb = body.indexOf('TweetTombstone') !== -1;
+      const hasVideo = body.indexOf('"video_info"') !== -1;
+      if (c3.ok && c3.status === 200 && hasVideo) {
+        synState = 'ok';
+        paintRow(r3, 'ok', `200 · ${c3.ms}ms`);
+        addLine(`syndication: OK 200 ${c3.ms}ms 含video_info`);
+      } else if (c3.ok && c3.status === 200 && isTomb) {
+        synState = 'tomb';
+        paintRow(r3, 'warn', `200 但 tombstone · ${c3.ms}ms`);
+        addLine(`syndication: TOMBSTONE 200 ${c3.ms}ms ${body.length}B`);
+      } else if (c3.ok && c3.status === 200) {
+        synState = 'novid';
+        paintRow(r3, 'warn', `200 但无视频 · ${c3.ms}ms`);
+        addLine(`syndication: NOVIDEO 200 ${c3.ms}ms ${body.length}B`);
+      } else if (c3.ok) {
+        synState = 'status';
+        paintRow(r3, 'warn', `${c3.status} · ${c3.ms}ms`);
+        addLine(`syndication: ${c3.status} ${c3.ms}ms`);
+      } else {
+        synState = 'fail';
+        paintRow(r3, 'bad', `${c3.err} · ${c3.ms}ms`);
+        addLine(`syndication: FAIL ${c3.err} ${c3.ms}ms`);
+      }
+    } else {
+      paintRow(r3, 'warn', '没有推文 ID');
+      addLine('syndication: SKIP 无推文ID');
+    }
+
+    // 4. 本地采集状态
+    const nVideo = document.querySelectorAll('[data-testid="videoPlayer"] video, [data-testid="videoComponent"] video').length;
+    paintRow(r4, byTweet.size ? 'ok' : 'warn',
+      `缓存 ${byTweet.size} 条 · 命中 ${stats.hits} · 视频元素 ${nVideo}`);
+    addLine(`local: tweets=${byTweet.size} hits=${stats.hits} videos=${nVideo} id=${tweetId || '-'}`);
+
+    // 结论
+    let msg, color;
+    if (!c1.ok) {
+      msg = '页面网络不通 → 代理/VPN 挂了，或 Clash 规则把 x.com 走了直连';
+      color = BAD_C;
+    } else if (!c2.ok) {
+      msg = '页面正常但视频 CDN 不通 → 多半是规则模式没覆盖 video.twimg.com，切全局试试';
+      color = WARN_C;
+    } else if (!cachedMp4) {
+      msg = 'CDN 通，但缓存里还没有视频链接 → 先打开带视频的推文，再点下载';
+      color = WARN_C;
+    } else if (c2.status >= 400) {
+      msg = '链路通，但这条 URL 换到 ' + c2.status + ' → 链接过期（tag 参数时效），重抓一次即可';
+      color = WARN_C;
+    } else if (synState === 'tomb') {
+      msg = '链路正常。这条 syndication 只给 tombstone（受限内容），下载走 hook/HTML，属正常';
+      color = OK_C;
+    } else if (synState === 'fail') {
+      msg = '链路正常，但 syndication 通道不通 → 自动降级到 HTML，不影响下载';
+      color = OK_C;
+    } else {
+      msg = '链路正常。若下载仍失败，可能是视频只有 m3u8，或体积过大';
+      color = OK_C;
+    }
+    verdict.textContent = msg;
+    verdict.style.color = color;
+    addLine('verdict: ' + msg);
+
+    diag.running = false;
+  }
+
+  function openDiag() {
+    if (diag.panel) {
+      diag.panel.remove();
+      diag.panel = null;
+      return;
+    }
+    const p = document.createElement('div');
+    p.style.cssText = [
+      'position:fixed', 'top:60px', 'right:16px', 'width:340px', 'z-index:2147483647',
+      'background:rgba(0,0,0,.94)', 'color:#e7e9ea',
+      'font:12px/1.7 ui-monospace,Consolas,Menlo,monospace',
+      'border:1px solid rgba(255,255,255,.16)', 'border-radius:12px',
+      'box-shadow:0 8px 32px rgba(0,0,0,.55)', 'padding:10px 12px',
+    ].join(';');
+    p.innerHTML = [
+      '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">',
+      '<b style="font:600 13px system-ui,sans-serif">X 视频下载 · 网络自检</b>',
+      '<span data-k="close" style="cursor:pointer;color:#8b98a5;padding:0 4px">✕</span>',
+      '</div>',
+      '<div data-k="body"></div>',
+      '<div data-k="verdict" style="margin:8px 0 4px;font:12px/1.6 system-ui,sans-serif;color:#8b98a5"></div>',
+      '<div style="display:flex;gap:8px;align-items:baseline;padding:5px 0;border-top:1px solid rgba(255,255,255,.12);font:12px system-ui,sans-serif">',
+      '<span style="flex:0 0 68px;color:#e7e9ea">保存到</span>',
+      '<span data-k="dirlabel" style="flex:1;color:#8b98a5;word-break:break-all">浏览器默认目录</span>',
+      '<span data-k="dirpick" style="cursor:pointer;color:#1d9bf0">选择</span>',
+      '<span data-k="dirclear" style="cursor:pointer;color:#8b98a5">重置</span>',
+      '</div>',
+      '<div style="display:flex;gap:8px;margin-top:6px">',
+      '<span data-k="rerun" style="cursor:pointer;color:#1d9bf0">重新测试</span>',
+      '<span data-k="copy" style="cursor:pointer;color:#1d9bf0">复制报告</span>',
+      '<span data-k="clear" style="cursor:pointer;color:#8b98a5">清空缓存</span>',
+      '</div>',
+    ].join('');
+    document.body.appendChild(p);
+    diag.panel = p;
+
+    p.querySelector('[data-k="close"]').onclick = () => { p.remove(); diag.panel = null; };
+    p.querySelector('[data-k="rerun"]').onclick = () => runDiag();
+    p.querySelector('[data-k="copy"]').onclick = () => {
+      const txt = 'X视频下载自检 ' + new Date().toISOString() + '\n' + diag.lines.join('\n');
+      try { GM_setClipboard(txt, 'text'); } catch (_) { try { navigator.clipboard.writeText(txt); } catch (__) {} }
+      toast('报告已复制');
+    };
+    p.querySelector('[data-k="clear"]').onclick = () => {
+      byTweet.clear();
+      stats.payloads = 0;
+      stats.hits = 0;
+      scanInlineScripts();
+      toast('已清空缓存并重扫内嵌数据');
+      runDiag();
+    };
+    p.querySelector('[data-k="dirpick"]').onclick = () => chooseDir();
+    p.querySelector('[data-k="dirclear"]').onclick = () => clearDir();
+
+    // 显示当前保存位置
+    (async () => {
+      const lbl = p.querySelector('[data-k="dirlabel"]');
+      if (!lbl) return;
+      const h = await getSavedDir(false);
+      if (h) {
+        lbl.textContent = h.name + '（直接写入，免弹窗）';
+        lbl.style.color = '#00ba7c';
+      } else {
+        lbl.textContent = '浏览器默认目录（多在 C 盘）';
+        lbl.style.color = '#8b98a5';
+      }
+    })();
+
+    runDiag();
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.altKey && e.shiftKey && (e.code === 'KeyD' || e.key === 'D' || e.key === 'd')) {
+      e.preventDefault();
+      openDiag();
+    }
+  }, true);
+
+  /* ================= 注入 ================= */
+
+  const BTN_CSS = [
+    'position:absolute', 'top:8px', 'left:8px', 'z-index:5',
+    'width:34px', 'height:34px', 'border-radius:50%', 'border:none',
+    'background:rgba(0,0,0,.62)', 'color:#fff', 'font:16px/34px system-ui,sans-serif',
+    'text-align:center', 'cursor:pointer', 'padding:0',
+    'backdrop-filter:blur(4px)', 'transition:background .15s',
+  ].join(';');
+
+  function inject() {
+    const players = document.querySelectorAll('[data-testid="videoPlayer"], [data-testid="videoComponent"]');
+    for (const player of players) {
+      if (player.dataset.xvdDone === '1') continue;
+      if (!player.querySelector('video')) continue;
+      player.dataset.xvdDone = '1';
+      if (getComputedStyle(player).position === 'static') player.style.position = 'relative';
+
+      const btn = document.createElement('button');
+      btn.textContent = '⬇';
+      btn.dataset.xvdBtn = '1';
+      btn.title = '下载视频（最高码率 mp4）· Shift+点击只复制直链';
+      btn.style.cssText = BTN_CSS;
+      btn.addEventListener('click', (e) => onClick(e, btn));
+      btn.addEventListener('mousedown', (e) => e.stopPropagation());
+      btn.addEventListener('mouseenter', () => { if (!btn.disabled) btn.style.background = 'rgba(29,155,240,.85)'; });
+      btn.addEventListener('mouseleave', () => { btn.style.background = 'rgba(0,0,0,.62)'; });
+      player.appendChild(btn);
+    }
+  }
+
+  function boot() {
+    inject();
+    setInterval(inject, 1000);
+    new MutationObserver(() => inject()).observe(document.body, { childList: true, subtree: true });
+    setTimeout(() => { scanInlineScripts(); log('boot done, tweets:', byTweet.size); }, 1500);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+  } else {
+    boot();
+  }
+})();

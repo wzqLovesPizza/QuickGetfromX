@@ -1,0 +1,4 @@
+# 统一用 LF 存库，Windows 批处理保留 CRLF
+* text=auto eol=lf
+*.bat text eol=crlf
+*.user.js text eol=lf
