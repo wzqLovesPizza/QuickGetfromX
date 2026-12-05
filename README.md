@@ -1,15 +1,16 @@
 # QuickGetfromX
 
-一个 X（Twitter）网页视频下载工具，两条路线互补：
+A simple tool to download videos from X (Twitter), in two complementary forms:
 
-- **`QuickGetfromX.user.js`** — 油猴脚本，视频左上角点一下直接下，支持续传
-- **`x_dl.py`** — yt-dlp 封装，命令行批量下载，m3u8 分流也能合
+- **`QuickGetfromX.user.js`** — Tampermonkey userscript. One click on a video, resumable downloads.
+- **`x_dl.py`** — a thin wrapper around yt-dlp. Batch downloads from the command line, and it can merge HLS-only videos.
 
-> A simple tool to quickly download videos from X.com. Requires a proxy (e.g. Clash) in mainland China.
+> Mainland China note: X and `video.twimg.com` are blocked there; a proxy such as Clash is required.
 
-## 为什么不能直接右键另存
+## Why you can't just right-click and save
 
-X 的播放器用 MSE，`<video>` 的 `src` 是 `blob:`，磁盘上没有对应文件。真实地址藏在页面数据里：
+X's player uses MSE, so `<video src>` is a `blob:` URL — there is no file behind it. The real
+addresses live in the page data:
 
 ```
 legacy.extended_entities.media[].video_info.variants[]
@@ -17,186 +18,199 @@ legacy.extended_entities.media[].video_info.variants[]
   └─ { content_type: "application/x-mpegURL", url: "…/pl/xxx.m3u8" }
 ```
 
-所以工具要做的只有两件事：**把 variants 挖出来**，**绕过跨域把文件写下去**。
+So the whole job is: **dig the variants out**, then **get the bytes past CORS onto disk**.
 
-## 特性
+## Features
 
-- 三级取址，任何一条通就能下：API 拦截 / syndication 接口 / 页面 HTML 正则
-- 不硬编码 GraphQL 字段路径，X 改接口后不容易整片失效
-- ≥48MB 自动改**流式写盘**，不占内存，几百 MB 也不会在 99% 崩
-- 断点续传（HTTP Range），中断后文件保留，下次接着下
-- 可指定保存文件夹，记住一次不再弹窗
-- `Alt+Shift+D` 网络自检：一眼看出是 VPN 挂了、还是只有 CDN 没走代理
+- Three-stage address resolution, any one succeeding is enough: API interception / syndication endpoint / page HTML regex
+- No hard-coded GraphQL field paths, so an X frontend rewrite doesn't kill everything at once
+- Files ≥48MB automatically switch to **streaming writes** — constant memory, no crash at 99%
+- Resumable downloads via HTTP `Range`; partial files survive an interruption
+- Pick a save folder once, then no more dialogs (or surprise C: drive fills)
+- `Alt+Shift+D` network self-check: tells you whether your VPN died or just the CDN is bypassing it
 
-## 快速开始
+## Getting started
 
-### A. 油猴脚本（推荐）
+### A. Userscript (recommended)
 
-1. 浏览器安装 [Tampermonkey](https://www.tampermonkey.net/)（Chrome / Edge / Firefox）
-2. 打开下面任一地址，Tampermonkey 会弹出安装页：
+1. Install [Tampermonkey](https://www.tampermonkey.net/) (Chrome / Edge / Firefox).
+2. Open either URL below; Tampermonkey will show its install page:
 
    ```
-   # jsDelivr 镜像（国内更稳，实测可用）
+   # jsDelivr mirror (faster / reachable in mainland China, verified working)
    https://cdn.jsdelivr.net/gh/wzqLovesPizza/QuickGetfromX@main/QuickGetfromX.user.js
 
-   # GitHub Raw（需要 raw.githubusercontent.com 可达）
+   # GitHub Raw (requires raw.githubusercontent.com to be reachable)
    https://raw.githubusercontent.com/wzqLovesPizza/QuickGetfromX/main/QuickGetfromX.user.js
    ```
 
-   jsDelivr 走 `@main` 会有几小时缓存，改完代码想立刻生效就换 Raw 地址。
+   jsDelivr caches `@main` for a few hours; if you need an edit to take effect immediately,
+   use the Raw URL instead.
 
-   也可以手动：Tampermonkey 面板 → 添加新脚本 → 清空模板 → 粘贴 [`QuickGetfromX.user.js`](QuickGetfromX.user.js) 全文 → `Ctrl+S`
-3. 打开 `x.com`，刷新
+   Manual alternative: Tampermonkey dashboard → Add new script → clear the template →
+   paste the contents of [`QuickGetfromX.user.js`](QuickGetfromX.user.js) → `Ctrl+S`.
+3. Open `x.com` and reload.
 
-视频**左上角**出现圆形 `⬇`：
+A round `⬇` appears in the top-left corner of every video:
 
-| 操作 | 行为 |
+| Action | Result |
 |---|---|
-| 单击 | 下载最高码率 mp4 |
-| `Shift` + 单击 | 只复制直链（配合 `curl -C -` 用） |
-| `Alt+Shift+D` | 打开网络自检面板（也在这里改保存位置） |
+| Click | Download the highest-bitrate mp4 |
+| `Shift` + click | Copy the direct URL only (for `curl -C -`) |
+| `Alt+Shift+D` | Open the network self-check panel (save-folder settings live here too) |
 
-文件名 `作者_推文id.mp4`。下载中按钮显示百分比，完成后变 `✓`。
+Files are named `author_tweetid.mp4`. The button shows progress and turns into `✓` when done.
 
-### B. 命令行
+### B. Command line
 
 ```bash
 python -m pip install -U yt-dlp
-# ffmpeg 建议装（合并音轨、拼 m3u8 分片）
+# ffmpeg recommended (merging tracks, concatenating HLS segments)
 
 python x_dl.py https://x.com/<user>/status/<id>
-python x_dl.py urls.txt --dir D:/videos          # 批量，一行一个链接
-python x_dl.py --probe https://x.com/...          # 只看有哪些清晰度
-python x_dl.py --cookies chrome https://x.com/... # 需要登录的内容
-python x_dl.py --proxy http://127.0.0.1:7897 ...  # 走代理
+python x_dl.py urls.txt --dir D:/videos          # batch, one URL per line
+python x_dl.py --probe https://x.com/...          # list available qualities only
+python x_dl.py --cookies chrome https://x.com/... # login-gated content
+python x_dl.py --proxy http://127.0.0.1:7897 ...  # go through a proxy
 ```
 
-Windows 上也可以把链接或 `urls.txt` 直接拖到 `x-dl.bat` 上。
+On Windows you can also drag a link or a `urls.txt` onto `x-dl.bat`.
 
-## 工作原理
+## How it works
 
-脚本按顺序试，任一条成功即可：
+The script tries these in order; the first hit wins:
 
-1. **hook `fetch` / `XMLHttpRequest`** — 递归扫描每个 JSON 响应，凡是带
-   `video_info.variants` 的节点就挂到最近的推文 `rest_id` 上。时间线滚动时最有效。
-2. **扫首屏内嵌 script** — 同类 JSON 可能直接写在 HTML 里。
-3. **syndication 接口** — `cdn.syndication.twimg.com/tweet-result`，token 由推文 id 现算，
-   约 3KB、带真实 bitrate，最轻。
-4. **重抓详情页 HTML** — 正则捞所有 `video.twimg.com` 链接（约 127KB）。
+1. **Hook `fetch` / `XMLHttpRequest`** — walk every JSON response recursively and attach any node
+   carrying `video_info.variants` to the nearest tweet `rest_id`. Most effective while scrolling a timeline.
+2. **Scan inline scripts** on first paint — the same JSON is sometimes embedded in the HTML.
+3. **Syndication endpoint** — `cdn.syndication.twimg.com/tweet-result`, with a token derived from the
+   tweet id. ~3KB, real bitrates, cheapest of the three.
+4. **Re-fetch the tweet's HTML** — regex out every `video.twimg.com` link (~127KB).
 
-直接打开推文详情页时，主推文的数据只存在于首屏 HTML，从来没走过 XHR，
-所以第 1 条会空手，真正生效的是 2/3/4。点按钮时文字会短暂显示 `SYN` / `HTML`，能看出走了哪条。
+When you land directly on a tweet's detail page, the primary tweet's data only exists in the
+server-rendered HTML and never went through XHR, so step 1 comes up empty and 2/3/4 do the work.
+The button briefly shows `SYN` or `HTML` so you can see which path was used.
 
-下载用 `GM_xmlhttpRequest` + `responseType: 'blob'`（小文件），或 `fetch` 流 + File System Access
-（大文件），二者都不受页面 CSP 影响。
+Downloads go through `GM_xmlhttpRequest` with `responseType: 'blob'` (small files) or a `fetch`
+stream into the File System Access API (large files); neither is affected by page CSP.
 
-## 保存位置
+## Where files are saved
 
-三种方式：
+- **Default** — the browser's download folder (usually on C:). To change it globally, use
+  `chrome://settings/downloads`.
+- **Pick a folder in the script (recommended)** — `Alt+Shift+D` → "Save to" → "Choose".
+  The directory handle is stored in IndexedDB, so every video is written straight there afterwards:
+  no dialogs, resumable. "Reset" goes back to the browser default.
+- **One-off for large files** — with no folder configured, files ≥48MB pop a save dialog, and
+  Chrome remembers the last directory you used.
 
-- **不设** — 走浏览器默认下载目录（多在 C 盘）。想换盘可改 `chrome://settings/downloads`。
-- **脚本内指定（推荐）** — `Alt+Shift+D` → 底部「保存到」→「选择」挑一个目录。
-  句柄存进 IndexedDB，之后所有视频直接写进去，免弹窗、可续传。点「重置」回到默认。
-- **大文件临时选** — 未设目录时 ≥48MB 会弹一次保存对话框，Chrome 会记住上次的目录。
+Directory handles rely on the File System Access API. After a reload the browser may ask once to
+re-confirm permission; if you decline, the script silently falls back to the default folder
+instead of failing. Firefox has no such API, so only the first option applies there.
 
-目录句柄靠 File System Access API，页面刷新后浏览器可能要求再确认一次权限；
-拒绝了会自动退回默认目录，不会卡住。Firefox 没有这套接口，只能用第一种。
+## Large files and resuming
 
-## 大文件与续传
+Assembling the whole response into a Blob means buffering the entire video in memory: fine for
+tens of MB, but **hundreds of MB dies at 99%** — and the error looks like a network problem
+(`HTTP 200 but empty body`, because the status code is fine while `response` is empty).
 
-整块下载要把视频整个攒进内存再拼成 Blob，几十 MB 还行，**几百 MB 会在 99% 崩**，
-报错还长得像网络问题（`HTTP 200 但内容为空` —— 状态码是对的，是 `response` 空了）。
+So the script sends a `HEAD` first:
 
-所以下载前先 `HEAD` 探体积：
+- **< 48MB** — plain Blob download, one click and you're done.
+- **≥ 48MB** — stream it: `fetch` a `ReadableStream`, flush to disk every 4MB, constant memory.
 
-- **< 48MB** — 整块下载，点一下就存
-- **≥ 48MB** — 流式：`fetch` 拿 `ReadableStream`，每 4MB 落盘一次，内存恒定
+**Resuming**: if the target file already has bytes, the script takes its size and sends
+`Range: bytes=N-`. The CDN replies `206` and writing continues from byte N. On failure it calls
+`close()` to commit what has been written (rather than `abort()`, which discards), so the partial
+file survives and the next click continues where it stopped.
 
-**续传**：目标文件已有内容时，取它的字节数发 `Range: bytes=N-`，CDN 回 `206`，
-从第 N 字节续写。中断时脚本调 `close()` 提交已写部分（而不是 `abort()` 丢弃），
-所以文件会保留，再点一次就接着下。
-
-超长视频更稳的办法是命令行：
+For very large videos, the command line is steadier:
 
 ```bash
-curl -C - --proxy http://127.0.0.1:7897 -o video.mp4 "<mp4 直链>"
-# 或
-aria2c -c -x8 -s8 -o video.mp4 "<mp4 直链>"
+curl -C - --proxy http://127.0.0.1:7897 -o video.mp4 "<mp4 url>"
+# or
+aria2c -c -x8 -s8 -o video.mp4 "<mp4 url>"
 ```
 
-直链用 `Shift` + 点击按钮复制。
+`Shift` + click the button to copy the direct URL.
 
-## 网络自检（Alt+Shift+D）
+## Network self-check (`Alt+Shift+D`)
 
-| 探测点 | 测什么 | 不通说明什么 |
+| Probe | What it tests | What a failure means |
 |---|---|---|
-| `x.com` | 同源 `robots.txt`，走浏览器真实网络路径 | 代理/VPN 整体挂了，或规则把 x.com 走了直连 |
-| `video CDN` | 对最后一条 mp4 发 `HEAD`（不耗流量） | 页面能开但 CDN 不通 → 该域没被规则覆盖 |
-| `syndication` | 兜底取址通道；**200 不代表有数据**（见下） | 传输不通是一回事，`tombstone` 是另一回事 |
-| `本地状态` | 缓存推文数、命中数、页面 video 元素数 | 为 0 说明 hook 没采到数据 |
+| `x.com` | Same-origin `robots.txt` over the browser's real network path | The proxy/VPN is down, or a rule sends `x.com` direct |
+| `video CDN` | `HEAD` against the last mp4 (no traffic cost) | Page works but the CDN doesn't → that domain isn't covered by your rules |
+| `syndication` | Fallback resolution channel; **200 does not mean data** (see below) | Transport failure is one thing, `tombstone` is another |
+| `local` | Cached tweet count, hit count, `<video>` elements on the page | Zero means the hook captured nothing |
 
-**syndication 的 200**：这是 X 给外站 embed 卡片用的公开通道，200 只代表请求成功。
-推文被标为敏感/受限时，它只回一个 46 字节的 `{"__typename":"TweetTombstone"}`，
-没有 media、没有 `video_info`。自检会标黄写成 `200 但 tombstone`，不会假装正常；
-下载会自动降级到 hook 或 HTML。这类受限推文的 HTML 对未登录请求同样不给媒体，
-所以 HTML 兜底依赖登录态（`credentials: 'include'`）。
+**About that syndication 200**: this endpoint is the public embed channel X uses to render tweet
+cards on other sites, so 200 only means "request succeeded". For tweets flagged sensitive or
+restricted it returns a 46-byte `{"__typename":"TweetTombstone"}` — no media, no `video_info`.
+The panel shows it as a yellow `200 but tombstone` instead of pretending it's healthy, and the
+downloader silently degrades to the hook or the HTML path. Note that the HTML for such tweets
+also omits media for unauthenticated requests, so the HTML fallback depends on your session
+(`credentials: 'include'`).
 
-面板底部还有「重新测试」「复制报告」「清空缓存」和保存位置设置。
-切了 Clash 模式（规则 ↔ 全局）之后按「重新测试」就能对比，不用刷新页面。
+The panel also has "Re-test", "Copy report", "Clear cache", and the save-folder setting.
+After switching Clash between rule and global mode, hit "Re-test" to compare — no page reload needed.
 
-## 代理 / VPN
+## Proxy / VPN
 
-**A 跟着浏览器走，B 谁的话都不听。**
+**The userscript goes wherever the browser goes; the CLI listens to nobody.**
 
-| Clash 状态 | 网页 | 油猴脚本 | 命令行 |
+| Clash state | Web page | Userscript | CLI |
 |---|---|---|---|
-| 系统代理 **开** | ✓ | ✓ | ✗ 需 `--proxy` / 环境变量 |
-| 虚拟网卡 / TUN **开** | ✓ | ✓ | ✓ 零配置 |
-| 系统代理开 + 规则**没覆盖** `video.twimg.com` | ✓ 能看 | ⚠ 下载卡住 | ✗ |
-| 都关 | ✗ | — | ✗ |
+| System proxy **on** | ✓ | ✓ | ✗ needs `--proxy` / env vars |
+| TUN / virtual NIC **on** | ✓ | ✓ | ✓ zero config |
+| System proxy on, rules **missing** `video.twimg.com` | ✓ loads | ⚠ downloads stall | ✗ |
+| Both off | ✗ | — | ✗ |
 
-「系统代理」只改 WinINET 设置，浏览器认；`curl` / Python / yt-dlp 只认
-`HTTP_PROXY` / `HTTPS_PROXY` 环境变量或自己的 `--proxy`。规则模式还有个坑：
-`x.com` 和 `video.twimg.com` 是两个域名，规则集常只覆盖前者 ——
-页面流畅、按钮正常、一按下载就卡，看着像脚本坏了，实际是 CDN 走了直连。
+The Windows "system proxy" setting only edits WinINET, which browsers honor but `curl`, Python and
+yt-dlp ignore — they only read `HTTP_PROXY` / `HTTPS_PROXY` or their own `--proxy` flag.
+Rule mode adds a trap: `x.com` and `video.twimg.com` are two different domains, and rule sets often
+cover only the former. You end up with a page that loads fine, a button that appears, and a download
+that stalls — which looks like a broken script but is really the CDN going direct.
 
-## 排错
+## Troubleshooting
 
-| 现象 | 处理 |
+| Symptom | Fix |
 |---|---|
-| 不出现按钮 | 确认脚本已启用、刷新页面、`@match` 含当前域名 |
-| 提示「四条路都没取到地址」 | 按 `Alt+Shift+D` 自检；看「已扫 N / 命中 M」：N=0 是 hook 没生效，M=0 是数据里没有视频 |
-| 提示 `HTTP 200 但内容为空` | 整块 Blob 内存撑不住，v1.5 起 ≥48MB 自动流式；仍失败用 `curl -C -` |
-| 下载到 99% 失败 | 同上，v1.5 起中断会保留已写部分 |
-| 页面正常但下载卡住 | 自检里 `x.com` 通而 `video CDN` 不通 → 规则没覆盖 `video.twimg.com`，切全局 |
-| 弹窗报 `SecurityError` | 用户手势过期，再点一次按钮（地址已缓存） |
-| 文件都落在 C 盘 | `Alt+Shift+D` →「保存到」→「选择」，或改 `chrome://settings/downloads` |
-| `x_dl.py` 报 SSL / 连接错误 | 加 `--proxy http://127.0.0.1:7897` |
-| `x_dl.py` 报 login / private | 加 `--cookies chrome`（或 edge / firefox） |
-| m3u8 下载后无声 | 缺 ffmpeg，或只拿到了视频 playlist；装 ffmpeg 重试 |
+| No button appears | Check the script is enabled, reload, and that `@match` covers the domain you're on |
+| "All four paths failed" | Press `Alt+Shift+D`. Look at "scanned N / hit M": N=0 means the hook never fired; M=0 means the payloads genuinely had no video |
+| `HTTP 200 but empty body` | Blob buffering couldn't hold the file. Since v1.5 anything ≥48MB streams instead; if it still fails use `curl -C -` |
+| Dies at 99% | Same cause; since v1.5 the partial file is kept and can be resumed |
+| Page fine, download stalls | In the self-check, `x.com` OK but `video CDN` failing → your rules don't cover `video.twimg.com`; switch to global |
+| `SecurityError` dialog | User activation expired — click the button again (the URL is cached) |
+| Everything lands on C: | `Alt+Shift+D` → "Save to" → "Choose", or change `chrome://settings/downloads` |
+| `x_dl.py` SSL / connection errors | Add `--proxy http://127.0.0.1:7897` |
+| `x_dl.py` reports login / private | Add `--cookies chrome` (or edge / firefox) |
+| HLS download has no audio | ffmpeg missing, or you only got the video playlist; install ffmpeg and retry |
 
-## 已知限制
+## Known limitations
 
-- **只有 m3u8 的视频**（部分老视频、回放）脚本下不了，会把 m3u8 地址复制到剪贴板交给 `x_dl.py`。
-  原因：浏览器端做 HLS remux 很麻烦，而且 X 的音频常是独立 playlist，硬拼会得到无声视频。
-- **敏感/受限推文**的 syndication 只回 tombstone，HTML 对未登录请求也不给媒体 → 依赖登录态。
-- 多视频推文会依次下载，文件名加 `_1` `_2`。
-- X 换 CDN 域名时，脚本的 `@connect` 需要同步更新。
+- **HLS-only videos** (some old clips, live replays) can't be downloaded by the userscript; it copies
+  the `.m3u8` URL to your clipboard for `x_dl.py` instead. Doing HLS remux in the browser is painful,
+  and X often ships audio as a separate playlist — naive concatenation yields a silent video.
+- **Sensitive / restricted tweets**: syndication returns a tombstone and the HTML omits media for
+  unauthenticated requests, so those depend on your logged-in session.
+- Tweets with multiple videos are downloaded sequentially, suffixed `_1`, `_2`.
+- If X moves to a different CDN domain, the script's `@connect` list needs updating.
 
-## 实测记录
+## What has been verified
 
-用真实推文验证过的部分：
+Against real tweets:
 
-- 推文页 mp4 变体：320x568 / 480x852 / 720x1280 / 1080x1920 + m3u8，提取后正确选中 1080x1920
-- CDN 响应头：`content-type: video/mp4`、`access-control-allow-origin: *`、`Accept-Ranges: bytes`
-- `Range: bytes=1000000-` → `206`，`Content-Length` 与 `Content-Range` 均正确，续传可行
-- `yt-dlp` 下载成功，文件头 `ftyp isom` 正常；无 ffmpeg 时走 `format: b` 也能下（音视频已封装）
-- 浏览器内 hook 路径与 File System Access 行为未在无 GUI 环境验证
+- Variants on a tweet page: 320x568 / 480x852 / 720x1280 / 1080x1920 plus one m3u8; extraction picks 1080x1920
+- CDN headers: `content-type: video/mp4`, `access-control-allow-origin: *`, `Accept-Ranges: bytes`
+- `Range: bytes=1000000-` → `206`, with correct `Content-Length` and `Content-Range` — resume is viable
+- yt-dlp download completed, `ftyp isom` header intact; without ffmpeg, `format: b` still works
+  (X's mp4 variants are already muxed)
+- Not verified: the in-browser hook path and File System Access behavior, for lack of a GUI environment
 
-## 边界
+## Scope
 
-自用、离线观看、不二次传播。别改成批量爬全站的东西。
+Personal use, offline viewing, no redistribution. Please don't turn this into a site-wide scraper.
 
 ---
 
-LICENSE 暂未添加，授权方式由作者决定。
+No LICENSE file yet — licensing is the author's call.
