@@ -33,8 +33,19 @@ legacy.extended_entities.media[].video_info.variants[]
 ### A. 油猴脚本（推荐）
 
 1. 浏览器安装 [Tampermonkey](https://www.tampermonkey.net/)（Chrome / Edge / Firefox）
-2. 打开 [`QuickGetfromX.user.js`](QuickGetfromX.user.js)，点 **Raw**，Tampermonkey 会弹出安装页
-   - 或手动：Tampermonkey 面板 → 添加新脚本 → 清空模板 → 粘贴全文 → `Ctrl+S`
+2. 打开下面任一地址，Tampermonkey 会弹出安装页：
+
+   ```
+   # jsDelivr 镜像（国内更稳，实测可用）
+   https://cdn.jsdelivr.net/gh/wzqLovesPizza/QuickGetfromX@main/QuickGetfromX.user.js
+
+   # GitHub Raw（需要 raw.githubusercontent.com 可达）
+   https://raw.githubusercontent.com/wzqLovesPizza/QuickGetfromX/main/QuickGetfromX.user.js
+   ```
+
+   jsDelivr 走 `@main` 会有几小时缓存，改完代码想立刻生效就换 Raw 地址。
+
+   也可以手动：Tampermonkey 面板 → 添加新脚本 → 清空模板 → 粘贴 [`QuickGetfromX.user.js`](QuickGetfromX.user.js) 全文 → `Ctrl+S`
 3. 打开 `x.com`，刷新
 
 视频**左上角**出现圆形 `⬇`：
