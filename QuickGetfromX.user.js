@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X · 视频一键下载（简易）
 // @namespace    local/x-video-dl
-// @version      1.6.1
+// @version      1.6.2
 // @description  在 X (Twitter) 网页视频左上角注入下载按钮，自动抓取最高码率 mp4
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -33,6 +33,9 @@
   'use strict';
 
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  const IS_TOUCH = (() => {
+    try { return matchMedia('(pointer: coarse)').matches; } catch (_) { return false; }
+  })();
   let DEBUG = false;
   try { DEBUG = localStorage.getItem('xvdDebug') === '1'; } catch (_) {}
   const log = (...a) => { if (DEBUG) console.log('[XVD]', ...a); };
@@ -527,7 +530,15 @@
 
   async function chooseDir() {
     const pick = dirPickerFn();
-    if (!pick) { toast('这个浏览器不支持选择文件夹，请改用 Chrome / Edge', 6000); return; }
+    if (!pick) {
+      toast(
+        IS_TOUCH
+          ? '手机浏览器没有"选择文件夹"的接口\n文件会存到系统下载目录，可在下载器里再移动'
+          : '这个浏览器不支持选择文件夹，请改用 Chrome / Edge',
+        7000
+      );
+      return;
+    }
     try {
       const h = await pick.call(W, { mode: 'readwrite', id: 'xvd-dl' });
       const saved = await kvSet('dir', h);
@@ -626,7 +637,13 @@
         toast('流式下载不可用（' + nm + '），退回整块下载', 5000);
       }
     } else if (big) {
-      toast('文件较大，整块下载容易失败\n建议改用 x_dl.py 或 curl -C -（本浏览器不支持写盘接口）', 6000);
+      const mb = (meta.size / 1048576).toFixed(0);
+      toast(
+        IS_TOUCH
+          ? '这个视频约 ' + mb + ' MB\n手机浏览器整块下载很容易失败，也存不到指定目录\n长按 ⬇ → 复制直链，交给下载器（1DM / ADM）'
+          : '文件较大，整块下载容易失败\n建议改用 x_dl.py 或 curl -C -（本浏览器不支持写盘接口）',
+        8000
+      );
     }
 
     // 3) 小文件 → 浏览器默认下载目录
@@ -1022,11 +1039,13 @@
       '<span data-k="dirpick" style="cursor:pointer;color:#1d9bf0">选择</span>',
       '<span data-k="dirclear" style="cursor:pointer;color:#8b98a5">重置</span>',
       '</div>',
-      '<div style="display:flex;gap:8px;margin-top:6px">',
+      '<div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">',
       '<span data-k="rerun" style="cursor:pointer;color:#1d9bf0">重新测试</span>',
       '<span data-k="copy" style="cursor:pointer;color:#1d9bf0">复制报告</span>',
+      '<span data-k="copylink" style="cursor:pointer;color:#1d9bf0">复制直链</span>',
       '<span data-k="clear" style="cursor:pointer;color:#8b98a5">清空缓存</span>',
       '</div>',
+      '<div data-k="touchhint" style="display:none;margin-top:6px;font:11px/1.5 system-ui,sans-serif;color:#8b98a5">触屏：长按视频上的 ⬇ 可再次打开本面板</div>',
     ].join('');
     document.body.appendChild(p);
     diag.panel = p;
@@ -1049,6 +1068,15 @@
     p.querySelector('[data-k="dirpick"]').onclick = () => chooseDir();
     p.querySelector('[data-k="dirclear"]').onclick = () => clearDir();
     p.querySelector('[data-k="dirgrant"]').onclick = () => grantDir();
+    p.querySelector('[data-k="copylink"]').onclick = () => {
+      const u = firstMp4Url();
+      if (!u) { toast('还没抓到视频链接，先打开一条带视频的推文', 5000); return; }
+      try { GM_setClipboard(u, 'text'); } catch (_) { try { navigator.clipboard.writeText(u); } catch (__) {} }
+      toast('最近一条的直链已复制\n可粘到下载器（1DM / ADM / aria2）里接管', 6000);
+    };
+
+    const hint = p.querySelector('[data-k="touchhint"]');
+    if (hint && matchMedia('(pointer: coarse)').matches) hint.style.display = 'block';
 
     refreshDirLabel();
     runDiag();
@@ -1082,9 +1110,37 @@
       const btn = document.createElement('button');
       btn.textContent = '⬇';
       btn.dataset.xvdBtn = '1';
-      btn.title = '下载视频（最高码率 mp4）· Shift+点击只复制直链';
+      btn.title = '下载视频（最高码率 mp4）· Shift+点击只复制直链 · 长按打开自检';
       btn.style.cssText = BTN_CSS;
-      btn.addEventListener('click', (e) => onClick(e, btn));
+
+      // 触屏没有 Shift / Alt+Shift+D，用长按开面板（600ms）
+      let pressTimer = null;
+      let longPressed = false;
+      const clearPress = () => { clearTimeout(pressTimer); pressTimer = null; };
+
+      btn.addEventListener('pointerdown', (ev) => {
+        longPressed = false;
+        clearPress();
+        pressTimer = setTimeout(() => {
+          longPressed = true;
+          pressTimer = null;
+          openDiag();
+        }, 600);
+        void ev;
+      });
+      btn.addEventListener('pointerup', clearPress);
+      btn.addEventListener('pointercancel', clearPress);
+      btn.addEventListener('pointerleave', clearPress);
+
+      btn.addEventListener('click', (e) => {
+        if (longPressed) {          // 长按已经开了面板，这次点击吞掉
+          longPressed = false;
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        onClick(e, btn);
+      });
       btn.addEventListener('mousedown', (e) => e.stopPropagation());
       btn.addEventListener('mouseenter', () => { if (!btn.disabled) btn.style.background = 'rgba(29,155,240,.85)'; });
       btn.addEventListener('mouseleave', () => { btn.style.background = 'rgba(0,0,0,.62)'; });

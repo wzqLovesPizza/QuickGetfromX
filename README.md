@@ -58,6 +58,7 @@ A round `⬇` appears in the top-left corner of every video:
 | Click | Download the highest-bitrate mp4 |
 | `Shift` + click | Copy the direct URL only (for `curl -C -`) |
 | `Alt+Shift+D` | Open the network self-check panel (save-folder settings live here too) |
+| Long-press (touch) | Open the same panel — phones have no Shift/Alt keys |
 
 Files are named `author_tweetid.mp4`. The button shows progress and turns into `✓` when done.
 
@@ -75,6 +76,28 @@ python x_dl.py --proxy http://127.0.0.1:7897 ...  # go through a proxy
 ```
 
 On Windows you can also drag a link or a `urls.txt` onto `x-dl.bat`.
+
+### C. Android
+
+Edge for Android (116+, since late 2024) supports extensions, so the userscript works there:
+
+1. Edge → `⋯` → Settings → Extensions → Get extensions → search **Tampermonkey** → Add
+2. Install the script from the same URL as above
+3. Open `x.com`; the `⬇` button appears on videos as usual
+
+Firefox for Android (120+) works too. **Chrome for Android does not support extensions at all**,
+and iOS browsers can't run userscripts either.
+
+Expect these differences on a phone:
+
+| On desktop | On Android |
+|---|---|
+| `Alt+Shift+D` opens the panel | No keyboard — **long-press the `⬇` button** instead |
+| `Shift` + click copies the link | Panel has a **Copy link** action |
+| Pick a save folder, stream large files | No File System Access API: files go to the system Downloads folder, and large files are buffered in memory (a few hundred MB will likely fail) |
+
+For anything big on a phone, long-press → **Copy link** → paste into a download manager
+(1DM, ADM, aria2) — those resume and don't care about browser memory limits.
 
 ## How it works
 
