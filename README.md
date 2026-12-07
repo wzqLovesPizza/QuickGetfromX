@@ -104,9 +104,23 @@ stream into the File System Access API (large files); neither is affected by pag
 - **One-off for large files** — with no folder configured, files ≥48MB pop a save dialog, and
   Chrome remembers the last directory you used.
 
-Directory handles rely on the File System Access API. After a reload the browser may ask once to
-re-confirm permission; if you decline, the script silently falls back to the default folder
-instead of failing. Firefox has no such API, so only the first option applies there.
+Directory handles rely on the File System Access API, and its permission model has a quirk worth
+knowing: **the handle is remembered, the permission is not always.** After a reload or a restart,
+`queryPermission()` can drop back to `prompt`, so a naive implementation "forgets" your folder and
+silently dumps files into Downloads on C:.
+
+What this script does instead:
+
+- The handle itself is stored in IndexedDB, so the folder name survives — the panel shows
+  `D:\videos (remembered, needs one grant)` rather than pretending nothing was set.
+- Clicking a download button re-requests the permission **inside that click's user gesture**,
+  so usually you just get a small "allow editing files" prompt and the download proceeds.
+- If the permission still can't be obtained, the download **stops with an explanation** instead of
+  quietly writing to C:. The panel has a one-click "Grant" for the same purpose.
+- Nothing works in incognito (storage is wiped), and `x.com` and `twitter.com` are different origins,
+  so each needs its own folder setting.
+
+Firefox has no File System Access API, so only the default-folder option applies there.
 
 ## Large files and resuming
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X · 视频一键下载（简易）
 // @namespace    local/x-video-dl
-// @version      1.6.0
+// @version      1.6.1
 // @description  在 X (Twitter) 网页视频左上角注入下载按钮，自动抓取最高码率 mp4
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -461,7 +461,11 @@
         tx.onsuccess = () => resolve();
         tx.onerror = () => reject(tx.error);
       });
-    } catch (_) {}
+      return true;
+    } catch (err) {
+      log('kvSet failed', key, err);
+      return false;   // 存不下句柄时要知道，否则会表现为"每次都要重新选"
+    }
   }
 
   async function kvDel(key) {
@@ -480,17 +484,45 @@
     return typeof f === 'function' ? f : null;
   }
 
-  // grant=true 时才尝试重新申请权限（需要有用户手势）
-  async function getSavedDir(grant) {
+  // 读目录状态：句柄可能还在，但权限在刷新后被降级成 prompt
+  async function readDirState() {
     const h = await kvGet('dir');
-    if (!h || typeof h.queryPermission !== 'function') return null;
-    let p = await h.queryPermission({ mode: 'readwrite' });
-    if (p === 'granted') return h;
-    if (grant) {
-      try { p = await h.requestPermission({ mode: 'readwrite' }); } catch (_) {}
-      if (p === 'granted') return h;
-    }
+    if (!h) return { handle: null, state: 'none', name: '' };
+    let p = 'prompt';
+    try {
+      if (typeof h.queryPermission === 'function') p = await h.queryPermission({ mode: 'readwrite' });
+    } catch (_) {}
+    return { handle: h, state: p, name: h.name || '' };
+  }
+
+  // 尝试拿到可用句柄；grant=true 时在用户手势内补一次权限申请
+  async function ensureDir(grant) {
+    const st = await readDirState();
+    if (!st.handle) return null;
+    if (st.state === 'granted') return st.handle;
+    if (!grant) return null;
+    try {
+      const p = await st.handle.requestPermission({ mode: 'readwrite' });
+      if (p === 'granted') {
+        toast('保存目录已授权：' + st.name, 3000);
+        return st.handle;
+      }
+    } catch (_) {}
     return null;
+  }
+
+  // 面板里点「授权」：一次性把权限补回来，不用重新挑文件夹
+  async function grantDir() {
+    const st = await readDirState();
+    if (!st.handle) { toast('还没有设置保存文件夹'); return; }
+    try {
+      const p = await st.handle.requestPermission({ mode: 'readwrite' });
+      if (p === 'granted') toast('已授权：' + st.name + '\n以后直接写进去', 5000);
+      else toast('授权被拒绝，仍走浏览器默认目录', 5000);
+    } catch (err) {
+      toast('授权失败：' + ((err && err.name) || '未知'), 5000);
+    }
+    refreshDirLabel();
   }
 
   async function chooseDir() {
@@ -498,21 +530,48 @@
     if (!pick) { toast('这个浏览器不支持选择文件夹，请改用 Chrome / Edge', 6000); return; }
     try {
       const h = await pick.call(W, { mode: 'readwrite', id: 'xvd-dl' });
-      await kvSet('dir', h);
-      toast('已记住下载文件夹：' + h.name + '\n之后直接写进去，不再弹窗', 5000);
+      const saved = await kvSet('dir', h);
+      try { await h.requestPermission({ mode: 'readwrite' }); } catch (_) {}
+      toast(
+        saved
+          ? '已记住下载文件夹：' + h.name + '\n之后直接写进去，不再弹窗'
+          : '已选 ' + h.name + '，但句柄没能存下来（浏览器限制？）\n下次可能还要再选一次',
+        6000
+      );
     } catch (err) {
       if (err && err.name === 'AbortError') return;
       toast('选择文件夹失败：' + ((err && err.name) || '未知'), 5000);
     }
-    if (diag.panel) { diag.panel.remove(); diag.panel = null; }
-    openDiag();
+    refreshDirLabel();
   }
 
   async function clearDir() {
     await kvDel('dir');
     toast('已改回浏览器默认下载目录');
-    if (diag.panel) { diag.panel.remove(); diag.panel = null; }
-    openDiag();
+    refreshDirLabel();
+  }
+
+  // 刷新面板里那一行的显示
+  async function refreshDirLabel() {
+    const lbl = diag.panel && diag.panel.querySelector('[data-k="dirlabel"]');
+    const grantEl = diag.panel && diag.panel.querySelector('[data-k="dirgrant"]');
+    if (!lbl) return;
+    const st = await readDirState();
+    if (!st.handle) {
+      lbl.textContent = '浏览器默认目录（多在 C 盘）';
+      lbl.style.color = '#8b98a5';
+      if (grantEl) grantEl.style.display = 'none';
+      return;
+    }
+    if (st.state === 'granted') {
+      lbl.textContent = st.name + '（已授权）';
+      lbl.style.color = '#00ba7c';
+      if (grantEl) grantEl.style.display = 'none';
+    } else {
+      lbl.textContent = st.name + '（已记住，需授权一次）';
+      lbl.style.color = '#ffd400';
+      if (grantEl) grantEl.style.display = '';
+    }
   }
 
   async function streamDownload(url, suggested, btn, meta) {
@@ -535,12 +594,11 @@
     return String(n).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 120) || 'video.mp4';
   }
 
-  async function downloadOne(p, name, btn) {
+  async function downloadOne(p, name, btn, dir) {
     const meta = p.kind === 'mp4' ? await headSize(p.url) : null;
     const big = !!(meta && meta.size >= STREAM_MIN);
 
-    // 1) 用户指定过文件夹 → 直接写进去（任意大小，免弹窗、可续传）
-    const dir = await getSavedDir(true);
+    // 1) 指定过文件夹 → 直接写进去（任意大小，免弹窗、可续传）
     if (dir) {
       try {
         const fh = await dir.getFileHandle(safeName(name), { create: true });
@@ -644,6 +702,12 @@
     }
     log('click', tweetId, 'cached:', byTweet.size);
 
+    // 目录权限要在用户手势内补，所以放在最前面（刷新后权限会被降级成 prompt）
+    const dirState = await readDirState();
+    let dir = dirState.handle;
+    if (dir && dirState.state !== 'granted') dir = await ensureDir(true);
+    const dirBlocked = !!dirState.handle && !dir;
+
     const groups = await resolveGroups(tweetId, btn);
     if (!groups) {
       btn.textContent = '⬇';
@@ -663,6 +727,19 @@
       btn.textContent = '⬇';
       btn.disabled = false;
       toast('解析出了链接，但没有 mp4（可能只有 m3u8）');
+      return;
+    }
+
+    // 有保存目录但拿不到权限：不静默落到 C 盘，明确让用户处理
+    if (dirBlocked) {
+      btn.textContent = '⬇';
+      btn.disabled = false;
+      toast(
+        '保存目录「' + dirState.name + '」还没授权，这次没下载\n' +
+        '按 Alt+Shift+D，点那一行的「授权」（一次就够）\n' +
+        '或在面板里「重置」改用浏览器默认目录',
+        9000
+      );
       return;
     }
 
@@ -687,7 +764,7 @@
       }
       const name = (handle ? handle + '_' : '') + tweetId + suffix + '.mp4';
       btn.textContent = '…';
-      await downloadOne(p, name, btn);
+      await downloadOne(p, name, btn, dir);
     }
     btn.disabled = false;
   }
@@ -882,6 +959,10 @@
       `缓存 ${byTweet.size} 条 · 命中 ${stats.hits} · 视频元素 ${nVideo}`);
     addLine(`local: tweets=${byTweet.size} hits=${stats.hits} videos=${nVideo} id=${tweetId || '-'}`);
 
+    // 保存目录状态也进报告，方便排查"每次都要重选"这类问题
+    const dst = await readDirState();
+    addLine(`dir: ${dst.name || '(default)'} state=${dst.state}`);
+
     // 结论
     let msg, color;
     if (!c1.ok) {
@@ -937,6 +1018,7 @@
       '<div style="display:flex;gap:8px;align-items:baseline;padding:5px 0;border-top:1px solid rgba(255,255,255,.12);font:12px system-ui,sans-serif">',
       '<span style="flex:0 0 68px;color:#e7e9ea">保存到</span>',
       '<span data-k="dirlabel" style="flex:1;color:#8b98a5;word-break:break-all">浏览器默认目录</span>',
+      '<span data-k="dirgrant" style="cursor:pointer;color:#ffd400;display:none">授权</span>',
       '<span data-k="dirpick" style="cursor:pointer;color:#1d9bf0">选择</span>',
       '<span data-k="dirclear" style="cursor:pointer;color:#8b98a5">重置</span>',
       '</div>',
@@ -966,21 +1048,9 @@
     };
     p.querySelector('[data-k="dirpick"]').onclick = () => chooseDir();
     p.querySelector('[data-k="dirclear"]').onclick = () => clearDir();
+    p.querySelector('[data-k="dirgrant"]').onclick = () => grantDir();
 
-    // 显示当前保存位置
-    (async () => {
-      const lbl = p.querySelector('[data-k="dirlabel"]');
-      if (!lbl) return;
-      const h = await getSavedDir(false);
-      if (h) {
-        lbl.textContent = h.name + '（直接写入，免弹窗）';
-        lbl.style.color = '#00ba7c';
-      } else {
-        lbl.textContent = '浏览器默认目录（多在 C 盘）';
-        lbl.style.color = '#8b98a5';
-      }
-    })();
-
+    refreshDirLabel();
     runDiag();
   }
 
