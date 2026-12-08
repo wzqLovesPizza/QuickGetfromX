@@ -415,7 +415,11 @@
     tasks.delete(t.key);
     if (t.btn) {
       delete t.btn.dataset.xvdKey;
-      if (t.btn.isConnected) { t.btn.textContent = '⬇'; t.btn.disabled = false; }
+      if (t.btn.isConnected) {
+        // ✓ / ✕ 留给它们自己的定时器恢复，别立刻擦掉
+        if (t.text !== '✓' && t.text !== '✕') t.btn.textContent = '⬇';
+        t.btn.disabled = false;
+      }
     }
     updateHud();
   }
