@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X · 视频一键下载（简易）
 // @namespace    local/x-video-dl
-// @version      1.6.2
+// @version      1.7.0
 // @description  在 X (Twitter) 网页视频左上角注入下载按钮，自动抓取最高码率 mp4
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -533,9 +533,9 @@
     if (!pick) {
       toast(
         IS_TOUCH
-          ? '手机浏览器没有"选择文件夹"的接口\n文件会存到系统下载目录，可在下载器里再移动'
+          ? '这个浏览器没有"选择文件夹"接口\nAndroid 需 Chrome / Edge 132+；老版本仍可用，但文件会存到系统下载目录'
           : '这个浏览器不支持选择文件夹，请改用 Chrome / Edge',
-        7000
+        8000
       );
       return;
     }
@@ -569,7 +569,7 @@
     if (!lbl) return;
     const st = await readDirState();
     if (!st.handle) {
-      lbl.textContent = '浏览器默认目录（多在 C 盘）';
+      lbl.textContent = IS_TOUCH ? '系统下载目录（未指定）' : '浏览器默认目录（多在 C 盘）';
       lbl.style.color = '#8b98a5';
       if (grantEl) grantEl.style.display = 'none';
       return;
@@ -585,18 +585,52 @@
     }
   }
 
-  async function streamDownload(url, suggested, btn, meta) {
-    const pick = pickerFn();
-    if (!pick) throw new Error('no-fs-api');
-    let handle;
+  /* ---------- 记住"这个文件名上次存到哪"，避免大文件每跑一次都弹窗 ---------- */
+
+  async function fhMapGet(name) {
+    const m = await kvGet('fhmap');
+    return (m && m[name]) || null;
+  }
+
+  async function fhMapPut(name, handle) {
+    const m = (await kvGet('fhmap')) || {};
+    m[name] = handle;
+    const keys = Object.keys(m);
+    if (keys.length > 30) delete m[keys[0]];   // 只留最近 30 个，别无限长
+    await kvSet('fhmap', m);
+  }
+
+  async function usableHandle(h, grant) {
+    if (!h || typeof h.queryPermission !== 'function') return null;
     try {
-      handle = await pick.call(W, {
-        suggestedName: suggested,
-        types: [{ description: 'MP4 视频', accept: { 'video/mp4': ['.mp4'] } }],
-      });
-    } catch (err) {
-      if (err && err.name === 'AbortError') { toast('已取消'); return; }
-      throw err;
+      let p = await h.queryPermission({ mode: 'readwrite' });
+      if (p === 'granted') return h;
+      if (grant) {
+        p = await h.requestPermission({ mode: 'readwrite' });
+        if (p === 'granted') return h;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  async function streamDownload(url, suggested, btn, meta) {
+    // 上次为同名文件选过位置？直接复用，不再弹窗（断点重试常见）
+    let handle = await usableHandle(await fhMapGet(suggested), true);
+
+    if (!handle) {
+      const pick = pickerFn();
+      if (!pick) throw new Error('no-fs-api');
+      try {
+        handle = await pick.call(W, {
+          id: 'xvd-save',              // 让对话框默认停在上次用的目录
+          suggestedName: suggested,
+          types: [{ description: 'MP4 视频', accept: { 'video/mp4': ['.mp4'] } }],
+        });
+      } catch (err) {
+        if (err && err.name === 'AbortError') { toast('已取消'); return; }
+        throw err;
+      }
+      await fhMapPut(suggested, handle);
     }
     return saveToHandle(handle, url, btn, meta);
   }
@@ -621,10 +655,18 @@
       }
     }
 
-    // 2) 大文件 → 弹保存对话框
+    // 2) 大文件 → 走文件选择器（同名文件会复用上次的位置，不重复弹）
     if (big && pickerFn()) {
-      toast('这个视频约 ' + (meta.size / 1048576).toFixed(0) +
-        ' MB，先选保存位置\n直接写盘，中断后可续传', 5000);
+      const mb = (meta.size / 1048576).toFixed(0);
+      const known = await fhMapGet(name);
+      toast(
+        known
+          ? '这个视频约 ' + mb + ' MB\n沿用上次的位置，直接写盘'
+          : '这个视频约 ' + mb + ' MB，先选保存位置\n' +
+            (IS_TOUCH ? '长按 ⬇ → 保存到 → 选择' : 'Alt+Shift+D → 保存到 → 选择') +
+            ' 一个文件夹，以后大小文件都不再弹窗',
+        6000
+      );
       try {
         return await streamDownload(p.url, name, btn, meta);
       } catch (err) {
@@ -640,7 +682,7 @@
       const mb = (meta.size / 1048576).toFixed(0);
       toast(
         IS_TOUCH
-          ? '这个视频约 ' + mb + ' MB\n手机浏览器整块下载很容易失败，也存不到指定目录\n长按 ⬇ → 复制直链，交给下载器（1DM / ADM）'
+          ? '这个视频约 ' + mb + ' MB\n当前浏览器没有写盘接口（Android 需 Chrome / Edge 132+）\n长按 ⬇ → 复制直链，交给下载器（1DM / ADM）'
           : '文件较大，整块下载容易失败\n建议改用 x_dl.py 或 curl -C -（本浏览器不支持写盘接口）',
         8000
       );

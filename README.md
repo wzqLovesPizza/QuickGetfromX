@@ -94,10 +94,28 @@ Expect these differences on a phone:
 |---|---|
 | `Alt+Shift+D` opens the panel | No keyboard — **long-press the `⬇` button** instead |
 | `Shift` + click copies the link | Panel has a **Copy link** action |
-| Pick a save folder, stream large files | No File System Access API: files go to the system Downloads folder, and large files are buffered in memory (a few hundred MB will likely fail) |
+| File System Access API available since Chrome/Edge 86 | Available on Android only from **Chrome/Edge 132** (early 2025); older builds fall back to plain downloads |
+| Files >48MB stream to the folder you picked | Same, **but only after you pick a folder** — see below |
 
-For anything big on a phone, long-press → **Copy link** → paste into a download manager
-(1DM, ADM, aria2) — those resume and don't care about browser memory limits.
+### The "small asks nothing, big asks every time" trap
+
+Without a configured folder the two sizes take different paths, and the difference is visible:
+
+- **< 48MB** → ordinary `<a download>` → the browser saves it to its download folder **silently**
+- **≥ 48MB** → `showSaveFilePicker()` → a save dialog, and that API **always** asks; it has no
+  "remember this location" concept of its own
+
+That isn't a bug in the script, but the mixed behaviour is confusing. Two mitigations are built in:
+
+1. **Since v1.7 the chosen file handle is remembered per filename**, so retrying or resuming the
+   same video no longer re-prompts. The dialog is also given `id: 'xvd-save'`, so it opens in the
+   folder you used last time.
+2. **To remove prompts entirely, pick a folder once** (`Alt+Shift+D`, or long-press on a phone →
+   "Save to" → "Choose"). After that both sizes write straight into it, no dialogs, resumable.
+
+For anything big on a phone, the download-manager route still has the fewest moving parts:
+long-press → **Copy link** → paste into 1DM, ADM or aria2 — they resume and don't care about
+browser memory limits.
 
 ## How it works
 
