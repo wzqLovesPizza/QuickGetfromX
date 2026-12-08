@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X · 视频一键下载（简易）
 // @namespace    local/x-video-dl
-// @version      1.7.0
+// @version      1.8.0
 // @description  在 X (Twitter) 网页视频左上角注入下载按钮，自动抓取最高码率 mp4
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -289,7 +289,33 @@
   /* ================= 提示条 ================= */
 
   let toastEl = null;
-  function toast(msg, ms = 4000) {
+  function toast(msg, ms = 4000, kind = 'info') {
+    // 失败类提示走独立元素：顶部、红边、带 ⚠、可点掉，避免被底部栏挡住
+    if (kind === 'error') {
+      if (!toastErrEl) {
+        toastErrEl = document.createElement('div');
+        toastErrEl.style.cssText = [
+          'position:fixed', 'left:50%', 'top:56px', 'transform:translateX(-50%)',
+          'background:rgba(28,8,10,.97)', 'color:#fff',
+          'font:600 14px/1.6 system-ui,sans-serif',
+          'padding:12px 18px', 'border-radius:12px', 'z-index:2147483647',
+          'max-width:82vw', 'box-shadow:0 8px 28px rgba(0,0,0,.5)',
+          'border:2px solid #f4212e', 'white-space:pre-wrap', 'text-align:left',
+          'cursor:pointer', 'animation:xvdShake .32s ease-in-out',
+        ].join(';');
+        toastErrEl.addEventListener('click', () => { toastErrEl.style.display = 'none'; });
+        document.body.appendChild(toastErrEl);
+      }
+      toastErrEl.textContent = '⚠ ' + msg + '\n\n（点击本提示可关闭）';
+      toastErrEl.style.display = 'block';
+      toastErrEl.style.animation = 'none';
+      void toastErrEl.offsetWidth;          // 重启动画
+      toastErrEl.style.animation = 'xvdShake .32s ease-in-out';
+      clearTimeout(toast._et);
+      toast._et = setTimeout(() => { toastErrEl.style.display = 'none'; }, ms);
+      return;
+    }
+
     if (!toastEl) {
       toastEl = document.createElement('div');
       toastEl.style.cssText = [
@@ -305,6 +331,106 @@
     toastEl.style.display = 'block';
     clearTimeout(toast._t);
     toast._t = setTimeout(() => { toastEl.style.display = 'none'; }, ms);
+  }
+
+  // 失败专用，默认停留更久
+  const toastError = (msg, ms = 12000) => toast(msg, ms, 'error');
+
+  let toastErrEl = null;
+
+  function ensureAnimStyles() {
+    if (document.getElementById('xvd-anim')) return;
+    const s = document.createElement('style');
+    s.id = 'xvd-anim';
+    s.textContent =
+      '@keyframes xvdShake{0%,100%{transform:translateX(-50%)}' +
+      '25%{transform:translateX(calc(-50% - 6px))}' +
+      '75%{transform:translateX(calc(-50% + 6px))}}';
+    (document.head || document.documentElement).appendChild(s);
+  }
+
+  /* ================= 下载进度悬浮球（视频划出屏幕时顶上显示） ================= */
+
+  const activeDownloads = new Map();   // btn -> { name }
+  let hudEl = null;
+  let hudPct = null;
+  let hudBadge = null;
+
+  function isOnScreen(el) {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return false;
+    return r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth;
+  }
+
+  function parsePct(text) {
+    const m = String(text || '').match(/(\d+(?:\.\d+)?)\s*%/);
+    return m ? Number(m[1]) : NaN;
+  }
+
+  function ensureHud() {
+    if (hudEl) return;
+    hudEl = document.createElement('div');
+    hudEl.style.cssText = [
+      // 避开 X 顶部的导航栏（约 53px），否则会盖住返回键
+      'position:fixed', 'top:62px', 'left:10px', 'z-index:2147483646',
+      'min-width:48px', 'height:40px', 'padding:0 12px',
+      'display:flex', 'align-items:center', 'justify-content:center',
+      'border-radius:20px', 'background:rgba(0,0,0,.8)', 'color:#fff',
+      'font:600 13px/1 system-ui,sans-serif',
+      'box-shadow:0 4px 16px rgba(0,0,0,.45)', 'backdrop-filter:blur(6px)',
+      'pointer-events:none', 'opacity:0', 'transition:opacity .18s',
+    ].join(';');
+
+    hudPct = document.createElement('span');
+    hudPct.textContent = '…';
+    hudEl.appendChild(hudPct);
+
+    hudBadge = document.createElement('span');
+    hudBadge.style.cssText = [
+      'position:absolute', 'top:-5px', 'right:-5px', 'min-width:18px', 'height:18px',
+      'border-radius:9px', 'background:#1d9bf0', 'color:#fff',
+      'font:600 10px/18px system-ui,sans-serif', 'text-align:center', 'padding:0 4px',
+      'display:none',
+    ].join(';');
+    hudEl.appendChild(hudBadge);
+
+    document.body.appendChild(hudEl);
+  }
+
+  function updateHud() {
+    if (!activeDownloads.size) {
+      if (hudEl) hudEl.style.opacity = '0';
+      return;
+    }
+
+    const off = [];
+    for (const [btn, rec] of activeDownloads) {
+      if (!isOnScreen(btn)) off.push({ btn, rec });
+    }
+    if (!off.length) {                    // 都在视野里：交给按钮自己显示
+      if (hudEl) hudEl.style.opacity = '0';
+      return;
+    }
+
+    ensureHud();
+    const pcts = off.map((o) => parsePct(o.btn.textContent)).filter((n) => !Number.isNaN(n));
+    hudPct.textContent = pcts.length
+      ? Math.round(pcts.reduce((a, b) => a + b, 0) / pcts.length) + '%'
+      : '…';
+    hudBadge.textContent = String(off.length);
+    hudBadge.style.display = off.length > 1 ? 'block' : 'none';
+    hudEl.style.opacity = '1';
+  }
+
+  function trackStart(btn) {
+    activeDownloads.set(btn, { at: Date.now() });
+    updateHud();
+  }
+
+  function trackEnd(btn) {
+    activeDownloads.delete(btn);
+    updateHud();
   }
 
   /* ================= 下载 ================= */
@@ -355,7 +481,7 @@
 
     const res = await fetch(url, { headers, cache: 'no-store' });
     if (!res.ok) {
-      toast('下载失败：HTTP ' + res.status);
+      toastError('下载失败：HTTP ' + res.status);
       return;
     }
     let append = start > 0 && res.status === 206;   // 服务端不理 Range 就只能重下
@@ -418,13 +544,13 @@
 
     if (!failed && grand && fin.size < grand) {
       btn.textContent = '✕';
-      toast('下载中断，但已保存 ' + sizeMb + ' MB\n再点一次会从断点续传', 8000);
+      toastError('下载中断，但已保存 ' + sizeMb + ' MB\n再点一次会从断点续传', 10000);
       return;
     }
     if (failed) {
       btn.textContent = '✕';
       const why = (failed && failed.name) || '读取中断';
-      toast('下载中断（' + why + '），已保留 ' + sizeMb + ' MB\n再点一次会从断点续传', 8000);
+      toastError('下载中断（' + why + '），已保留 ' + sizeMb + ' MB\n再点一次会从断点续传', 10000);
       return;
     }
 
@@ -640,6 +766,19 @@
   }
 
   async function downloadOne(p, name, btn, dir) {
+    trackStart(btn);
+    try {
+      return await downloadOneInner(p, name, btn, dir);
+    } finally {
+      // 视频已经划走的话，下完了得告诉他一声
+      const done = btn.textContent === '✓';
+      const away = !isOnScreen(btn);
+      trackEnd(btn);
+      if (done && away) toast('已下载完成：' + name, 5000);
+    }
+  }
+
+  async function downloadOneInner(p, name, btn, dir) {
     const meta = p.kind === 'mp4' ? await headSize(p.url) : null;
     const big = !!(meta && meta.size >= STREAM_MIN);
 
@@ -651,7 +790,7 @@
         return await saveToHandle(fh, p.url, btn, meta);
       } catch (err) {
         log('dir write failed', err);
-        toast('写入自定义文件夹失败（' + ((err && err.name) || '未知') + '）\n退回默认方式', 6000);
+        toastError('写入自定义文件夹失败（' + ((err && err.name) || '未知') + '）\n退回默认方式', 8000);
       }
     }
 
@@ -714,30 +853,30 @@
             // 状态码正常但内容为空 —— 整块 Blob 撑不住，内存里拼不出来
             btn.textContent = '✕';
             btn.disabled = false;
-            toast(
+            toastError(
               '下载失败：HTTP ' + r.status + ' 但内容为空\n' +
               '这是文件太大、整块内存拼不出来，不是网络问题\n' +
               '改用流式下载（支持写盘的浏览器）或命令行 x_dl.py',
-              9000
+              12000
             );
             setTimeout(() => { if (btn.textContent === '✕') btn.textContent = '⬇'; }, 2500);
           } else {
             btn.textContent = '✕';
             btn.disabled = false;
-            toast('下载失败：HTTP ' + r.status + ' · Alt+Shift+D 自检');
+            toastError('下载失败：HTTP ' + r.status + ' · Alt+Shift+D 自检');
             setTimeout(() => { if (btn.textContent === '✕') btn.textContent = '⬇'; }, 2500);
           }
           resolve();
         },
         onerror: () => {
           btn.textContent = '✕'; btn.disabled = false;
-          toast('下载失败：网络错误\n可能是 VPN 掉了，或 CDN 没走代理 · Alt+Shift+D 自检', 6000);
+          toastError('下载失败：网络错误\n可能是 VPN 掉了，或 CDN 没走代理\n按 Alt+Shift+D 自检', 12000);
           setTimeout(() => { if (btn.textContent === '✕') btn.textContent = '⬇'; }, 2500);
           resolve();
         },
         ontimeout: () => {
           btn.textContent = '✕'; btn.disabled = false;
-          toast('下载超时，视频可能太大');
+          toastError('下载超时，视频可能太大');
           setTimeout(() => { if (btn.textContent === '✕') btn.textContent = '⬇'; }, 2500);
           resolve();
         },
@@ -756,7 +895,7 @@
     if (!tweetId) {
       btn.textContent = '⬇';
       btn.disabled = false;
-      toast('没找到推文 ID');
+      toastError('没找到推文 ID');
       return;
     }
     log('click', tweetId, 'cached:', byTweet.size);
@@ -771,11 +910,11 @@
     if (!groups) {
       btn.textContent = '⬇';
       btn.disabled = false;
-      toast(
+      toastError(
         '四条路都没取到地址（hook / 内嵌数据 / syndication / HTML）\n' +
         '已扫 ' + stats.payloads + ' 个响应，命中 ' + stats.hits + ' 个视频，缓存 ' + byTweet.size + ' 条推文\n' +
-        '按 Alt+Shift+D 打开网络自检，能看出是 VPN 挂了还是只有 CDN 不通',
-        9000
+        (IS_TOUCH ? '长按 ⬇' : '按 Alt+Shift+D') + ' 打开网络自检，能看出是 VPN 挂了还是只有 CDN 不通',
+        14000
       );
       return;
     }
@@ -785,7 +924,7 @@
     if (!picks.length) {
       btn.textContent = '⬇';
       btn.disabled = false;
-      toast('解析出了链接，但没有 mp4（可能只有 m3u8）');
+      toastError('解析出了链接，但没有 mp4（可能只有 m3u8）');
       return;
     }
 
@@ -793,11 +932,11 @@
     if (dirBlocked) {
       btn.textContent = '⬇';
       btn.disabled = false;
-      toast(
+      toastError(
         '保存目录「' + dirState.name + '」还没授权，这次没下载\n' +
-        '按 Alt+Shift+D，点那一行的「授权」（一次就够）\n' +
+        (IS_TOUCH ? '长按 ⬇' : '按 Alt+Shift+D') + '，点那一行的「授权」（一次就够）\n' +
         '或在面板里「重置」改用浏览器默认目录',
-        9000
+        14000
       );
       return;
     }
@@ -1190,11 +1329,32 @@
     }
   }
 
+  // 触屏首次访问给一次"长按开面板"的提示，免得永远找不到入口
+  function maybeShowTouchTip() {
+    if (!IS_TOUCH) return;
+    try { if (localStorage.getItem('xvdTouchTip') === '1') return; } catch (_) {}
+
+    let tries = 0;
+    const timer = setInterval(() => {
+      tries++;
+      if (document.querySelector('[data-xvd-btn="1"]')) {
+        clearInterval(timer);
+        toast('长按视频左上角的 ⬇ 可打开自检面板\n（桌面版是 Alt+Shift+D）', 9000);
+        try { localStorage.setItem('xvdTouchTip', '1'); } catch (_) {}
+      } else if (tries > 20) {
+        clearInterval(timer);
+      }
+    }, 2000);
+  }
+
   function boot() {
+    ensureAnimStyles();
     inject();
     setInterval(inject, 1000);
+    setInterval(updateHud, 400);
     new MutationObserver(() => inject()).observe(document.body, { childList: true, subtree: true });
     setTimeout(() => { scanInlineScripts(); log('boot done, tweets:', byTweet.size); }, 1500);
+    maybeShowTouchTip();
   }
 
   if (document.readyState === 'loading') {

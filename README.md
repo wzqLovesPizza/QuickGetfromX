@@ -27,6 +27,8 @@ So the whole job is: **dig the variants out**, then **get the bytes past CORS on
 - Files ≥48MB automatically switch to **streaming writes** — constant memory, no crash at 99%
 - Resumable downloads via HTTP `Range`; partial files survive an interruption
 - Pick a save folder once, then no more dialogs (or surprise C: drive fills)
+- **Floating progress pill** when you scroll the downloading video out of view, with a count badge for parallel downloads
+- Failures show up as a prominent red banner at the top, not a quiet toast at the bottom
 - `Alt+Shift+D` network self-check: tells you whether your VPN died or just the CDN is bypassing it
 
 ## Getting started
@@ -59,6 +61,19 @@ A round `⬇` appears in the top-left corner of every video:
 | `Shift` + click | Copy the direct URL only (for `curl -C -`) |
 | `Alt+Shift+D` | Open the network self-check panel (save-folder settings live here too) |
 | Long-press (touch) | Open the same panel — phones have no Shift/Alt keys |
+
+Inside that panel: re-run the self-check, copy a diagnostic report, copy the last mp4 link,
+clear the cache, and choose the save folder.
+
+### While a download is running
+
+If you scroll the video away, a floating pill stays at the top-left showing the percentage
+(an average, if several are running); when more than one off-screen download is active, a small
+badge on its corner shows the count. Scroll back and the pill disappears — the button in the video
+takes over again. If a download finishes while you're elsewhere, you get a short "downloaded" toast.
+
+Failures and exceptions use a separate banner: red border, ⚠, fixed at the top so a phone's bottom
+bar can't cover it, tap to dismiss.
 
 Files are named `author_tweetid.mp4`. The button shows progress and turns into `✓` when done.
 
