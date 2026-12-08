@@ -41,15 +41,18 @@ So the whole job is: **dig the variants out**, then **get the bytes past CORS on
 2. Open either URL below; Tampermonkey will show its install page:
 
    ```
-   # jsDelivr mirror (faster / reachable in mainland China, verified working)
+   # pinned version — served immediately, no CDN cache delay (recommended)
+   https://cdn.jsdelivr.net/gh/wzqLovesPizza/QuickGetfromX@v1.10.1/QuickGetfromX.user.js
+
+   # latest on main — jsDelivr caches this for a few hours
    https://cdn.jsdelivr.net/gh/wzqLovesPizza/QuickGetfromX@main/QuickGetfromX.user.js
 
    # GitHub Raw (requires raw.githubusercontent.com to be reachable)
    https://raw.githubusercontent.com/wzqLovesPizza/QuickGetfromX/main/QuickGetfromX.user.js
    ```
 
-   jsDelivr caches `@main` for a few hours; if you need an edit to take effect immediately,
-   use the Raw URL instead.
+   A tag reference is immutable, so jsDelivr doesn't hold it behind the `@main` cache —
+   that's the quickest way to pick up a new version.
 
    Manual alternative: Tampermonkey dashboard → Add new script → clear the template →
    paste the contents of [`QuickGetfromX.user.js`](QuickGetfromX.user.js) → `Ctrl+S`.
