@@ -72,6 +72,21 @@ If you scroll the video away, a floating pill stays at the top-left showing the 
 badge on its corner shows the count. Scroll back and the pill disappears — the button in the video
 takes over again. If a download finishes while you're elsewhere, you get a short "downloaded" toast.
 
+**Click the pill** and it expands into a task list — every active download with its filename,
+a progress bar and the percentage:
+
+```
+┌───────────────────────────────┐
+│ 1. user_2128…mp4          62% │
+│ █████████████░░░░░░░░░        │
+│ 2. user_2129…mp4          18% │
+│ ████░░░░░░░░░░░░░░░░░░        │
+└───────────────────────────────┘
+```
+
+Click the pill again (or anywhere else) to collapse. The list stays visible even when all the
+videos are back on screen, so it works as a proper task monitor.
+
 Failures and exceptions use a separate banner: red border, ⚠, fixed at the top so a phone's bottom
 bar can't cover it, tap to dismiss.
 

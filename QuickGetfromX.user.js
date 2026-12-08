@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X · 视频一键下载（简易）
 // @namespace    local/x-video-dl
-// @version      1.8.0
+// @version      1.9.0
 // @description  在 X (Twitter) 网页视频左上角注入下载按钮，自动抓取最高码率 mp4
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -355,6 +355,10 @@
   let hudEl = null;
   let hudPct = null;
   let hudBadge = null;
+  let hudList = null;          // 展开后的下载列表
+  let hudEmpty = null;         // 列表里的"空"占位
+  let hudExpanded = false;
+  const hudRows = new Map();   // btn -> { root, fill, pct }
 
   function isOnScreen(el) {
     if (!el || !el.isConnected) return false;
@@ -370,16 +374,18 @@
 
   function ensureHud() {
     if (hudEl) return;
-    hudEl = document.createElement('div');
+    hudEl = document.createElement('button');
+    hudEl.type = 'button';
+    hudEl.title = '下载中 · 点击展开/收起';
     hudEl.style.cssText = [
       // 避开 X 顶部的导航栏（约 53px），否则会盖住返回键
       'position:fixed', 'top:62px', 'left:10px', 'z-index:2147483646',
       'min-width:48px', 'height:40px', 'padding:0 12px',
       'display:flex', 'align-items:center', 'justify-content:center',
-      'border-radius:20px', 'background:rgba(0,0,0,.8)', 'color:#fff',
-      'font:600 13px/1 system-ui,sans-serif',
+      'border:0', 'border-radius:20px', 'background:rgba(0,0,0,.8)', 'color:#fff',
+      'font:600 13px/1 system-ui,sans-serif', 'cursor:pointer',
       'box-shadow:0 4px 16px rgba(0,0,0,.45)', 'backdrop-filter:blur(6px)',
-      'pointer-events:none', 'opacity:0', 'transition:opacity .18s',
+      'opacity:0', 'transition:opacity .18s',
     ].join(';');
 
     hudPct = document.createElement('span');
@@ -395,36 +401,138 @@
     ].join(';');
     hudEl.appendChild(hudBadge);
 
+    hudEl.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      hudExpanded = !hudExpanded;
+      updateHud();
+    });
+
+    // 展开时点空白处收起
+    document.addEventListener('click', (e) => {
+      if (!hudExpanded) return;
+      if (hudEl && (hudEl.contains(e.target) || (hudList && hudList.contains(e.target)))) return;
+      hudExpanded = false;
+      updateHud();
+    }, true);
+
     document.body.appendChild(hudEl);
+
+    hudList = document.createElement('div');
+    hudList.style.cssText = [
+      'position:fixed', 'top:110px', 'left:10px', 'width:260px', 'max-width:76vw',
+      'max-height:46vh', 'overflow:auto', 'z-index:2147483646',
+      'background:rgba(0,0,0,.9)', 'color:#e7e9ea', 'border-radius:12px',
+      'padding:10px 12px', 'display:none',
+      'box-shadow:0 8px 28px rgba(0,0,0,.5)', 'border:1px solid rgba(255,255,255,.14)',
+      'font:12px/1.4 system-ui,sans-serif', 'backdrop-filter:blur(8px)',
+    ].join(';');
+    document.body.appendChild(hudList);
+
+    hudEmpty = document.createElement('div');
+    hudEmpty.textContent = '没有进行中的下载';
+    hudEmpty.style.cssText = 'color:#8b98a5;display:none';
+    hudList.appendChild(hudEmpty);
+  }
+
+  function hudRowFor(btn, name, idx) {
+    let row = hudRows.get(btn);
+    if (row) return row;
+    const root = document.createElement('div');
+    root.style.cssText = 'margin-bottom:9px';
+
+    const head = document.createElement('div');
+    head.style.cssText = 'display:flex;gap:8px;align-items:baseline';
+
+    const nm = document.createElement('span');
+    nm.textContent = (idx ? idx + '. ' : '') + name;
+    nm.style.cssText = 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e7e9ea';
+
+    const pct = document.createElement('span');
+    pct.textContent = '…';
+    pct.style.cssText = 'flex:0 0 auto;color:#1d9bf0;font-variant-numeric:tabular-nums';
+
+    head.append(nm, pct);
+
+    const track = document.createElement('div');
+    track.style.cssText =
+      'margin-top:4px;height:5px;border-radius:3px;background:rgba(255,255,255,.16);overflow:hidden';
+
+    const fill = document.createElement('div');
+    fill.style.cssText =
+      'height:100%;width:0;background:#1d9bf0;border-radius:3px;transition:width .3s ease';
+    track.appendChild(fill);
+
+    root.append(head, track);
+    hudList.appendChild(root);
+
+    row = { root, fill, pct, nm };
+    hudRows.set(btn, row);
+    return row;
   }
 
   function updateHud() {
+    // 没有任务：收起并隐藏
     if (!activeDownloads.size) {
       if (hudEl) hudEl.style.opacity = '0';
+      if (hudList) hudList.style.display = 'none';
+      hudRows.forEach((r) => r.root.remove());
+      hudRows.clear();
       return;
     }
 
     const off = [];
-    for (const [btn, rec] of activeDownloads) {
-      if (!isOnScreen(btn)) off.push({ btn, rec });
+    for (const [btn] of activeDownloads) {
+      if (!isOnScreen(btn)) off.push(btn);
     }
-    if (!off.length) {                    // 都在视野里：交给按钮自己显示
+
+    // 收起状态：只有"有视频被划走"才浮出来；展开状态：只要在下载就可见
+    const shouldShow = hudExpanded ? true : off.length > 0;
+    if (!shouldShow) {
       if (hudEl) hudEl.style.opacity = '0';
+      if (hudList) hudList.style.display = 'none';
       return;
     }
 
     ensureHud();
-    const pcts = off.map((o) => parsePct(o.btn.textContent)).filter((n) => !Number.isNaN(n));
+
+    const basis = hudExpanded ? [...activeDownloads.keys()] : off;
+    const pcts = basis.map((b) => parsePct(b.textContent)).filter((n) => !Number.isNaN(n));
     hudPct.textContent = pcts.length
       ? Math.round(pcts.reduce((a, b) => a + b, 0) / pcts.length) + '%'
       : '…';
     hudBadge.textContent = String(off.length);
-    hudBadge.style.display = off.length > 1 ? 'block' : 'none';
+    hudBadge.style.display = off.length > 1 && !hudExpanded ? 'block' : 'none';
     hudEl.style.opacity = '1';
+
+    // 列表
+    if (!hudExpanded) {
+      hudList.style.display = 'none';
+      return;
+    }
+
+    hudList.style.display = 'block';
+    const alive = new Set();
+    let i = 0;
+    for (const [btn, rec] of activeDownloads) {
+      i++;
+      alive.add(btn);
+      const row = hudRowFor(btn, rec.name || '(未命名)', i);
+      const p = parsePct(btn.textContent);
+      const known = !Number.isNaN(p);
+      row.pct.textContent = known ? p + '%' : (btn.textContent || '…');
+      row.fill.style.width = known ? Math.min(100, p) + '%' : '0%';
+      row.fill.style.opacity = known ? '1' : '.35';
+    }
+    // 清掉已完成的行
+    hudRows.forEach((r, btn) => {
+      if (!alive.has(btn)) { r.root.remove(); hudRows.delete(btn); }
+    });
+    hudEmpty.style.display = hudRows.size ? 'none' : 'block';
   }
 
-  function trackStart(btn) {
-    activeDownloads.set(btn, { at: Date.now() });
+  function trackStart(btn, name) {
+    activeDownloads.set(btn, { name, at: Date.now() });
     updateHud();
   }
 
@@ -766,7 +874,7 @@
   }
 
   async function downloadOne(p, name, btn, dir) {
-    trackStart(btn);
+    trackStart(btn, name);
     try {
       return await downloadOneInner(p, name, btn, dir);
     } finally {
