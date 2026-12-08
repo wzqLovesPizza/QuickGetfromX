@@ -94,6 +94,13 @@ a progress bar, how much has arrived, and the current speed:
 - Click the pill again (or anywhere else) to collapse. The list stays visible even when all the
   videos are back on screen, so it works as a proper task monitor.
 
+**Why it pauses at 100%.** `createWritable()` uses a temp-file + commit model: bytes go into a
+browser-managed scratch area, and `close()` copies the whole thing into the real file and syncs
+metadata. That final step is pure disk I/O proportional to file size, so a 500MB video can sit
+silently for several seconds (worse on phone storage or an SD card, where MediaStore also rescans).
+It's not a hang — since v1.10.1 the button and the list say **writing to disk** instead of showing
+a stuck 100%, and the speed figure is cleared rather than left stale.
+
 **Tasks are keyed by tweet, not by the button**, which is why they survive X's in-app navigation:
 scroll away, open another post, and the download continues while the pill shows its progress.
 Come back to the original tweet and the button re-attaches to the running task instead of starting

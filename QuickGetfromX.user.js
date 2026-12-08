@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X · 视频一键下载（简易）
 // @namespace    local/x-video-dl
-// @version      1.10.0
+// @version      1.10.1
 // @description  在 X (Twitter) 网页视频左上角注入下载按钮，自动抓取最高码率 mp4
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -383,6 +383,16 @@
     if (t.btn) t.btn.textContent = text;   // 断开的按钮也写，回来时读得到
   }
 
+  // 数据收完之后到文件真正落地之间没有进度可报，单独标一个状态
+  function enterCommit(t, label) {
+    t.phase = 'commit';
+    t.pct = 100;
+    t.text = label;
+    t.bps = 0;
+    if (t.btn) t.btn.textContent = label;
+    updateHud();
+  }
+
   function reportBytes(t, done, total) {
     const now = performance.now();
     if (!t.lastAt) { t.lastAt = now; t.lastBytes = done; }
@@ -401,6 +411,7 @@
     const t = {
       key: tweetId + '#' + idx, tweetId, name, btn,
       text: '…', pct: NaN, done: 0, total: 0, bps: 0,
+      phase: 'download',        // download | commit（收尾落盘，没有进度可报）
       lastAt: 0, lastBytes: 0, cancelled: false,
       // 默认取消：只打标记，后面的步骤各自检查；网络阶段会覆盖成真正的 abort
       abort: () => { t.cancelled = true; },
@@ -600,11 +611,17 @@
       row.fill.style.opacity = known ? '1' : '.35';
 
       let foot = '';
-      if (t.total) foot = fmtMB(t.done) + '/' + fmtMB(t.total);
-      else if (t.done) foot = fmtMB(t.done);
-      const sp = fmtSpeed(t.bps);
-      if (sp && !t.cancelled) foot += (foot ? ' · ' : '') + sp;
-      if (t.cancelled) foot = '已取消' + (foot ? ' · ' + foot : '');
+      if (t.phase === 'commit') {
+        foot = t.text === '保存中'
+          ? '交给浏览器写入磁盘…'
+          : '写入磁盘中…（大文件这一步要几秒）';
+      } else {
+        if (t.total) foot = fmtMB(t.done) + '/' + fmtMB(t.total);
+        else if (t.done) foot = fmtMB(t.done);
+        const sp = fmtSpeed(t.bps);
+        if (sp && !t.cancelled) foot += (foot ? ' · ' : '') + sp;
+        if (t.cancelled) foot = '已取消' + (foot ? ' · ' + foot : '');
+      }
       row.foot.textContent = foot;
     }
 
@@ -728,6 +745,7 @@
         reportBytes(t, got, grand);
       }
       await flush();
+      if (!t.cancelled) enterCommit(t, '写入中');
     } catch (err) {
       failed = err;
       try { await flush(); } catch (_) {}
@@ -746,7 +764,7 @@
       toast('已取消，保留了 ' + sizeMb + ' MB\n再点一次会从断点续传', 6000);
       return;
     }
-    if (!failed && grand && fin.size < grand) {
+    if (!failed && grand && fin.size < grand - 65536) {
       setText(t, '✕');
       toastError('下载中断，但已保存 ' + sizeMb + ' MB\n再点一次会从断点续传', 10000);
       return;
@@ -1056,6 +1074,7 @@
         onload: (r) => {
           if (t.cancelled) { setText(t, '✕'); resolve(); return; }
           if (r.status >= 200 && r.status < 300 && r.response) {
+            enterCommit(t, '保存中');
             saveBlob(r.response, filename);
             t.bps = 0;
             setText(t, '✓');
