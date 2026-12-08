@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X · 视频一键下载（简易）
 // @namespace    local/x-video-dl
-// @version      1.9.0
+// @version      1.10.0
 // @description  在 X (Twitter) 网页视频左上角注入下载按钮，自动抓取最高码率 mp4
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -349,16 +349,18 @@
     (document.head || document.documentElement).appendChild(s);
   }
 
-  /* ================= 下载进度悬浮球（视频划出屏幕时顶上显示） ================= */
+  /* ================= 下载任务 & 悬浮球 ================= */
 
-  const activeDownloads = new Map();   // btn -> { name }
+  // 任务以「推文id#序号」为键，而不是绑在按钮上：
+  // 这样页面切走、按钮被虚拟列表回收，任务照样活着，回来还能接上进度。
+  const tasks = new Map();
   let hudEl = null;
   let hudPct = null;
   let hudBadge = null;
-  let hudList = null;          // 展开后的下载列表
-  let hudEmpty = null;         // 列表里的"空"占位
+  let hudList = null;
+  let hudEmpty = null;
   let hudExpanded = false;
-  const hudRows = new Map();   // btn -> { root, fill, pct }
+  const hudRows = new Map();   // key -> { root, fill, pct, nm, foot }
 
   function isOnScreen(el) {
     if (!el || !el.isConnected) return false;
@@ -370,6 +372,57 @@
   function parsePct(text) {
     const m = String(text || '').match(/(\d+(?:\.\d+)?)\s*%/);
     return m ? Number(m[1]) : NaN;
+  }
+
+  const fmtMB = (n) => (n / 1048576).toFixed(1) + 'MB';
+  const fmtSpeed = (bps) => (bps > 0 ? (bps / 1048576).toFixed(1) + 'MB/s' : '');
+
+  function setText(t, text) {
+    t.text = text;
+    t.pct = parsePct(text);
+    if (t.btn) t.btn.textContent = text;   // 断开的按钮也写，回来时读得到
+  }
+
+  function reportBytes(t, done, total) {
+    const now = performance.now();
+    if (!t.lastAt) { t.lastAt = now; t.lastBytes = done; }
+    const dt = (now - t.lastAt) / 1000;
+    if (dt >= 0.5) {
+      const inst = (done - t.lastBytes) / dt;
+      t.bps = t.bps > 0 ? t.bps * 0.65 + inst * 0.35 : inst;
+      t.lastAt = now;
+      t.lastBytes = done;
+    }
+    t.done = done;
+    if (total) t.total = total;
+  }
+
+  function startTask(tweetId, idx, name, btn) {
+    const t = {
+      key: tweetId + '#' + idx, tweetId, name, btn,
+      text: '…', pct: NaN, done: 0, total: 0, bps: 0,
+      lastAt: 0, lastBytes: 0, cancelled: false,
+      // 默认取消：只打标记，后面的步骤各自检查；网络阶段会覆盖成真正的 abort
+      abort: () => { t.cancelled = true; },
+    };
+    tasks.set(t.key, t);
+    if (btn) btn.dataset.xvdKey = t.key;
+    updateHud();
+    return t;
+  }
+
+  function endTask(t) {
+    tasks.delete(t.key);
+    if (t.btn) {
+      delete t.btn.dataset.xvdKey;
+      if (t.btn.isConnected) { t.btn.textContent = '⬇'; t.btn.disabled = false; }
+    }
+    updateHud();
+  }
+
+  function findTaskByTweet(tweetId) {
+    for (const t of tasks.values()) if (t.tweetId === tweetId) return t;
+    return null;
   }
 
   function ensureHud() {
@@ -420,7 +473,7 @@
 
     hudList = document.createElement('div');
     hudList.style.cssText = [
-      'position:fixed', 'top:110px', 'left:10px', 'width:260px', 'max-width:76vw',
+      'position:fixed', 'top:110px', 'left:10px', 'width:280px', 'max-width:78vw',
       'max-height:46vh', 'overflow:auto', 'z-index:2147483646',
       'background:rgba(0,0,0,.9)', 'color:#e7e9ea', 'border-radius:12px',
       'padding:10px 12px', 'display:none',
@@ -435,24 +488,43 @@
     hudList.appendChild(hudEmpty);
   }
 
-  function hudRowFor(btn, name, idx) {
-    let row = hudRows.get(btn);
+  function hudRowFor(t) {
+    let row = hudRows.get(t.key);
     if (row) return row;
+
     const root = document.createElement('div');
-    root.style.cssText = 'margin-bottom:9px';
+    root.style.cssText = 'margin-bottom:11px';
 
     const head = document.createElement('div');
     head.style.cssText = 'display:flex;gap:8px;align-items:baseline';
 
     const nm = document.createElement('span');
-    nm.textContent = (idx ? idx + '. ' : '') + name;
-    nm.style.cssText = 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e7e9ea';
+    nm.textContent = t.name;
+    nm.style.cssText =
+      'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e7e9ea';
 
     const pct = document.createElement('span');
     pct.textContent = '…';
     pct.style.cssText = 'flex:0 0 auto;color:#1d9bf0;font-variant-numeric:tabular-nums';
 
-    head.append(nm, pct);
+    // 取消按钮
+    const x = document.createElement('span');
+    x.textContent = '✕';
+    x.title = '取消下载';
+    x.style.cssText = 'flex:0 0 auto;cursor:pointer;color:#f4212e;padding:0 2px;line-height:1';
+    x.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof t.abort === 'function') {
+        t.cancelled = true;
+        try { t.abort(); } catch (_) {}
+        toast('正在取消…', 2000);
+      } else {
+        toast('这个任务暂时无法中断（正在解析地址）', 3000);
+      }
+    });
+
+    head.append(nm, pct, x);
 
     const track = document.createElement('div');
     track.style.cssText =
@@ -463,17 +535,20 @@
       'height:100%;width:0;background:#1d9bf0;border-radius:3px;transition:width .3s ease';
     track.appendChild(fill);
 
-    root.append(head, track);
+    const foot = document.createElement('div');
+    foot.style.cssText =
+      'margin-top:3px;color:#8b98a5;font-size:11px;font-variant-numeric:tabular-nums';
+
+    root.append(head, track, foot);
     hudList.appendChild(root);
 
-    row = { root, fill, pct, nm };
-    hudRows.set(btn, row);
+    row = { root, fill, pct, nm, foot };
+    hudRows.set(t.key, row);
     return row;
   }
 
   function updateHud() {
-    // 没有任务：收起并隐藏
-    if (!activeDownloads.size) {
+    if (!tasks.size) {
       if (hudEl) hudEl.style.opacity = '0';
       if (hudList) hudList.style.display = 'none';
       hudRows.forEach((r) => r.root.remove());
@@ -481,12 +556,12 @@
       return;
     }
 
+    // 任务绑的按钮不在视野里（或已经被 SPA 换页回收）就算"离屏"
     const off = [];
-    for (const [btn] of activeDownloads) {
-      if (!isOnScreen(btn)) off.push(btn);
+    for (const t of tasks.values()) {
+      if (!isOnScreen(t.btn)) off.push(t);
     }
 
-    // 收起状态：只有"有视频被划走"才浮出来；展开状态：只要在下载就可见
     const shouldShow = hudExpanded ? true : off.length > 0;
     if (!shouldShow) {
       if (hudEl) hudEl.style.opacity = '0';
@@ -496,8 +571,8 @@
 
     ensureHud();
 
-    const basis = hudExpanded ? [...activeDownloads.keys()] : off;
-    const pcts = basis.map((b) => parsePct(b.textContent)).filter((n) => !Number.isNaN(n));
+    const basis = hudExpanded ? [...tasks.values()] : off;
+    const pcts = basis.map((t) => t.pct).filter((n) => !Number.isNaN(n));
     hudPct.textContent = pcts.length
       ? Math.round(pcts.reduce((a, b) => a + b, 0) / pcts.length) + '%'
       : '…';
@@ -505,7 +580,6 @@
     hudBadge.style.display = off.length > 1 && !hudExpanded ? 'block' : 'none';
     hudEl.style.opacity = '1';
 
-    // 列表
     if (!hudExpanded) {
       hudList.style.display = 'none';
       return;
@@ -513,32 +587,27 @@
 
     hudList.style.display = 'block';
     const alive = new Set();
-    let i = 0;
-    for (const [btn, rec] of activeDownloads) {
-      i++;
-      alive.add(btn);
-      const row = hudRowFor(btn, rec.name || '(未命名)', i);
-      const p = parsePct(btn.textContent);
-      const known = !Number.isNaN(p);
-      row.pct.textContent = known ? p + '%' : (btn.textContent || '…');
-      row.fill.style.width = known ? Math.min(100, p) + '%' : '0%';
+    for (const t of tasks.values()) {
+      alive.add(t.key);
+      const row = hudRowFor(t);
+      const known = !Number.isNaN(t.pct);
+      row.pct.textContent = known ? Math.round(t.pct) + '%' : (t.text || '…');
+      row.fill.style.width = known ? Math.min(100, t.pct) + '%' : '0%';
       row.fill.style.opacity = known ? '1' : '.35';
+
+      let foot = '';
+      if (t.total) foot = fmtMB(t.done) + '/' + fmtMB(t.total);
+      else if (t.done) foot = fmtMB(t.done);
+      const sp = fmtSpeed(t.bps);
+      if (sp && !t.cancelled) foot += (foot ? ' · ' : '') + sp;
+      if (t.cancelled) foot = '已取消' + (foot ? ' · ' + foot : '');
+      row.foot.textContent = foot;
     }
-    // 清掉已完成的行
-    hudRows.forEach((r, btn) => {
-      if (!alive.has(btn)) { r.root.remove(); hudRows.delete(btn); }
+
+    hudRows.forEach((r, key) => {
+      if (!alive.has(key)) { r.root.remove(); hudRows.delete(key); }
     });
     hudEmpty.style.display = hudRows.size ? 'none' : 'block';
-  }
-
-  function trackStart(btn, name) {
-    activeDownloads.set(btn, { name, at: Date.now() });
-    updateHud();
-  }
-
-  function trackEnd(btn) {
-    activeDownloads.delete(btn);
-    updateHud();
   }
 
   /* ================= 下载 ================= */
@@ -576,18 +645,31 @@
   /**
    * 写入指定文件句柄：边读边写盘，不攒内存；文件已有内容则从末尾续传。
    */
-  async function saveToHandle(handle, url, btn, meta) {
+  async function saveToHandle(handle, url, t, meta) {
     const existing = await handle.getFile();
     let start = existing.size || 0;
     const total = (meta && meta.size) || 0;
 
     if (total && start > total) start = 0;           // 选错文件了
-    if (total && start === total) { toast('这个文件已经下完了'); return; }
+    if (total && start === total) {
+      setText(t, '✓');
+      toast('这个文件已经下完了');
+      return;
+    }
 
     const headers = {};
     if (start > 0) headers.Range = 'bytes=' + start + '-';
 
-    const res = await fetch(url, { headers, cache: 'no-store' });
+    const ctrl = new AbortController();
+    t.abort = () => ctrl.abort();
+
+    let res;
+    try {
+      res = await fetch(url, { headers, cache: 'no-store', signal: ctrl.signal });
+    } catch (err) {
+      if (t.cancelled) return;
+      throw err;
+    }
     if (!res.ok) {
       toastError('下载失败：HTTP ' + res.status);
       return;
@@ -602,6 +684,8 @@
 
     const lenHeader = Number(res.headers.get('content-length') || 0);
     const grand = total || (start + lenHeader) || 0;
+    t.total = grand;
+    t.done = start;
 
     const writable = await handle.createWritable(append ? { keepExistingData: true } : undefined);
     if (append) await writable.seek(start);
@@ -632,10 +716,12 @@
         bufSize += value.byteLength;
         written += value.byteLength;
         if (bufSize >= FLUSH) await flush();
+
         const got = start + written;
-        btn.textContent = grand
+        setText(t, grand
           ? Math.round((got / grand) * 100) + '%'
-          : (got / 1048576).toFixed(0) + 'M';
+          : (got / 1048576).toFixed(0) + 'M');
+        reportBytes(t, got, grand);
       }
       await flush();
     } catch (err) {
@@ -649,21 +735,28 @@
 
     const fin = await handle.getFile();
     const sizeMb = (fin.size / 1048576).toFixed(1);
+    t.done = fin.size;
 
+    if (t.cancelled) {
+      setText(t, '✕');
+      toast('已取消，保留了 ' + sizeMb + ' MB\n再点一次会从断点续传', 6000);
+      return;
+    }
     if (!failed && grand && fin.size < grand) {
-      btn.textContent = '✕';
+      setText(t, '✕');
       toastError('下载中断，但已保存 ' + sizeMb + ' MB\n再点一次会从断点续传', 10000);
       return;
     }
     if (failed) {
-      btn.textContent = '✕';
+      setText(t, '✕');
       const why = (failed && failed.name) || '读取中断';
       toastError('下载中断（' + why + '），已保留 ' + sizeMb + ' MB\n再点一次会从断点续传', 10000);
       return;
     }
 
-    btn.textContent = '✓';
-    setTimeout(() => { if (btn.textContent === '✓') btn.textContent = '⬇'; }, 2500);
+    t.bps = 0;
+    setText(t, '✓');
+    setTimeout(() => { if (t.btn && t.btn.textContent === '✓') t.btn.textContent = '⬇'; }, 2500);
   }
 
   /* ---------- 保存位置设置（记住一个文件夹，避免每次都问 / 都往 C 盘跑） ---------- */
@@ -847,7 +940,7 @@
     return null;
   }
 
-  async function streamDownload(url, suggested, btn, meta) {
+  async function streamDownload(url, suggested, t, meta) {
     // 上次为同名文件选过位置？直接复用，不再弹窗（断点重试常见）
     let handle = await usableHandle(await fhMapGet(suggested), true);
 
@@ -866,36 +959,40 @@
       }
       await fhMapPut(suggested, handle);
     }
-    return saveToHandle(handle, url, btn, meta);
+    return saveToHandle(handle, url, t, meta);
   }
 
   function safeName(n) {
     return String(n).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 120) || 'video.mp4';
   }
 
-  async function downloadOne(p, name, btn, dir) {
-    trackStart(btn, name);
+  async function downloadOne(p, name, t, dir) {
     try {
-      return await downloadOneInner(p, name, btn, dir);
+      return await downloadOneInner(p, name, t, dir);
     } finally {
-      // 视频已经划走的话，下完了得告诉他一声
-      const done = btn.textContent === '✓';
-      const away = !isOnScreen(btn);
-      trackEnd(btn);
+      // 已经划走/切页了，下完得告诉他一声
+      const done = t.text === '✓';
+      const away = !isOnScreen(t.btn);
+      const cancelled = t.cancelled;
+      endTask(t);
       if (done && away) toast('已下载完成：' + name, 5000);
+      if (cancelled) log('task cancelled', t.key);
     }
   }
 
-  async function downloadOneInner(p, name, btn, dir) {
+  async function downloadOneInner(p, name, t, dir) {
+    if (t.cancelled) return;
     const meta = p.kind === 'mp4' ? await headSize(p.url) : null;
+    if (t.cancelled) return;
     const big = !!(meta && meta.size >= STREAM_MIN);
+    if (meta && meta.size) t.total = meta.size;
 
     // 1) 指定过文件夹 → 直接写进去（任意大小，免弹窗、可续传）
     if (dir) {
       try {
         const fh = await dir.getFileHandle(safeName(name), { create: true });
-        btn.textContent = '0%';
-        return await saveToHandle(fh, p.url, btn, meta);
+        setText(t, '0%');
+        return await saveToHandle(fh, p.url, t, meta);
       } catch (err) {
         log('dir write failed', err);
         toastError('写入自定义文件夹失败（' + ((err && err.name) || '未知') + '）\n退回默认方式', 8000);
@@ -915,7 +1012,7 @@
         6000
       );
       try {
-        return await streamDownload(p.url, name, btn, meta);
+        return await streamDownload(p.url, name, t, meta);
       } catch (err) {
         log('stream failed', err);
         const nm = (err && err.name) || '未知';
@@ -936,65 +1033,90 @@
     }
 
     // 3) 小文件 → 浏览器默认下载目录
-    return gmDownload(p.url, name, btn);
+    return gmDownload(p.url, name, t);
   }
 
-  function gmDownload(url, filename, btn) {
+  function gmDownload(url, filename, t) {
     return new Promise((resolve) => {
-      GM_xmlhttpRequest({
+      const req = GM_xmlhttpRequest({
         method: 'GET',
         url,
         responseType: 'blob',
         timeout: 15 * 60 * 1000,
         onprogress: (e) => {
-          btn.textContent = e.lengthComputable
+          setText(t, e.lengthComputable
             ? Math.round((e.loaded / e.total) * 100) + '%'
-            : (e.loaded / 1048576).toFixed(1) + 'M';
+            : (e.loaded / 1048576).toFixed(1) + 'M');
+          reportBytes(t, e.loaded, e.lengthComputable ? e.total : 0);
         },
         onload: (r) => {
+          if (t.cancelled) { setText(t, '✕'); resolve(); return; }
           if (r.status >= 200 && r.status < 300 && r.response) {
             saveBlob(r.response, filename);
-            btn.textContent = '✓';
-            btn.disabled = false;
-            setTimeout(() => { if (btn.textContent === '✓') btn.textContent = '⬇'; }, 2500);
+            t.bps = 0;
+            setText(t, '✓');
+            if (t.btn) t.btn.disabled = false;
+            setTimeout(() => { if (t.btn && t.btn.textContent === '✓') t.btn.textContent = '⬇'; }, 2500);
           } else if (r.status >= 200 && r.status < 300) {
             // 状态码正常但内容为空 —— 整块 Blob 撑不住，内存里拼不出来
-            btn.textContent = '✕';
-            btn.disabled = false;
+            setText(t, '✕');
+            if (t.btn) t.btn.disabled = false;
             toastError(
               '下载失败：HTTP ' + r.status + ' 但内容为空\n' +
               '这是文件太大、整块内存拼不出来，不是网络问题\n' +
               '改用流式下载（支持写盘的浏览器）或命令行 x_dl.py',
               12000
             );
-            setTimeout(() => { if (btn.textContent === '✕') btn.textContent = '⬇'; }, 2500);
+            setTimeout(() => { if (t.btn && t.btn.textContent === '✕') t.btn.textContent = '⬇'; }, 2500);
           } else {
-            btn.textContent = '✕';
-            btn.disabled = false;
-            toastError('下载失败：HTTP ' + r.status + ' · Alt+Shift+D 自检');
-            setTimeout(() => { if (btn.textContent === '✕') btn.textContent = '⬇'; }, 2500);
+            setText(t, '✕');
+            if (t.btn) t.btn.disabled = false;
+            toastError('下载失败：HTTP ' + r.status + ' · ' + (IS_TOUCH ? '长按 ⬇ 自检' : 'Alt+Shift+D 自检'));
+            setTimeout(() => { if (t.btn && t.btn.textContent === '✕') t.btn.textContent = '⬇'; }, 2500);
           }
           resolve();
         },
         onerror: () => {
-          btn.textContent = '✕'; btn.disabled = false;
-          toastError('下载失败：网络错误\n可能是 VPN 掉了，或 CDN 没走代理\n按 Alt+Shift+D 自检', 12000);
-          setTimeout(() => { if (btn.textContent === '✕') btn.textContent = '⬇'; }, 2500);
+          if (t.cancelled) { setText(t, '✕'); resolve(); return; }
+          setText(t, '✕');
+          if (t.btn) t.btn.disabled = false;
+          toastError('下载失败：网络错误\n可能是 VPN 掉了，或 CDN 没走代理\n' + (IS_TOUCH ? '长按 ⬇ 自检' : '按 Alt+Shift+D 自检'), 12000);
+          setTimeout(() => { if (t.btn && t.btn.textContent === '✕') t.btn.textContent = '⬇'; }, 2500);
           resolve();
         },
         ontimeout: () => {
-          btn.textContent = '✕'; btn.disabled = false;
+          setText(t, '✕');
+          if (t.btn) t.btn.disabled = false;
           toastError('下载超时，视频可能太大');
-          setTimeout(() => { if (btn.textContent === '✕') btn.textContent = '⬇'; }, 2500);
+          setTimeout(() => { if (t.btn && t.btn.textContent === '✕') t.btn.textContent = '⬇'; }, 2500);
+          resolve();
+        },
+        onabort: () => {
+          setText(t, '✕');
+          if (t.btn) t.btn.disabled = false;
+          t.bps = 0;
+          toast('已取消下载', 4000);
           resolve();
         },
       });
+
+      // 供列表里的 ✕ 调用
+      t.abort = () => { t.cancelled = true; try { req.abort(); } catch (_) {} };
     });
   }
 
   async function onClick(e, btn) {
     e.preventDefault();
     e.stopPropagation();
+
+    // 这个按钮关联的任务还在跑（比如切页回来又看到它）→ 不重复下载，直接给进度
+    if (btn.dataset.xvdKey && tasks.has(btn.dataset.xvdKey)) {
+      hudExpanded = true;
+      updateHud();
+      toast('这个视频正在下载，进度见左上角列表', 4000);
+      return;
+    }
+
     if (btn.disabled) return;
     btn.disabled = true;
     btn.textContent = '…';
@@ -1069,10 +1191,11 @@
         continue;
       }
       const name = (handle ? handle + '_' : '') + tweetId + suffix + '.mp4';
-      btn.textContent = '…';
-      await downloadOne(p, name, btn, dir);
+      const t = startTask(tweetId, i, name, btn);
+      setText(t, '…');
+      await downloadOne(p, name, t, dir);
     }
-    btn.disabled = false;
+    if (btn.isConnected) btn.disabled = false;
   }
 
   /* ================= 自检面板（Alt+Shift+D） ================= */
@@ -1434,6 +1557,19 @@
       btn.addEventListener('mouseenter', () => { if (!btn.disabled) btn.style.background = 'rgba(29,155,240,.85)'; });
       btn.addEventListener('mouseleave', () => { btn.style.background = 'rgba(0,0,0,.62)'; });
       player.appendChild(btn);
+
+      // 切页/回到同一条推文时，把新按钮接到正在跑的任务上，继续显示进度
+      const tid = tweetIdOf(btn);
+      if (tid) {
+        const t = findTaskByTweet(tid);
+        if (t) {
+          t.btn = btn;
+          btn.dataset.xvdKey = t.key;
+          btn.textContent = t.text;
+          btn.disabled = true;
+          btn.title = '正在下载，点击查看进度';
+        }
+      }
     }
   }
 

@@ -28,6 +28,8 @@ So the whole job is: **dig the variants out**, then **get the bytes past CORS on
 - Resumable downloads via HTTP `Range`; partial files survive an interruption
 - Pick a save folder once, then no more dialogs (or surprise C: drive fills)
 - **Floating progress pill** when you scroll the downloading video out of view, with a count badge for parallel downloads
+- Click the pill for a task list with filename, progress bar, `12.4/48.0MB` and live speed — plus a ✕ to cancel
+- Downloads survive in-app navigation: browse away, open another post, come back — the task keeps running and the button picks its progress back up
 - Failures show up as a prominent red banner at the top, not a quiet toast at the bottom
 - `Alt+Shift+D` network self-check: tells you whether your VPN died or just the CDN is bypassing it
 
@@ -73,19 +75,30 @@ badge on its corner shows the count. Scroll back and the pill disappears — the
 takes over again. If a download finishes while you're elsewhere, you get a short "downloaded" toast.
 
 **Click the pill** and it expands into a task list — every active download with its filename,
-a progress bar and the percentage:
+a progress bar, how much has arrived, and the current speed:
 
 ```
-┌───────────────────────────────┐
-│ 1. user_2128…mp4          62% │
-│ █████████████░░░░░░░░░        │
-│ 2. user_2129…mp4          18% │
-│ ████░░░░░░░░░░░░░░░░░░        │
-└───────────────────────────────┘
+┌──────────────────────────────────────┐
+│ 1. user_2128…mp4   62%   ✕           │
+│ ███████████████░░░░░░░░░░░           │
+│ 23.4/48.0MB · 3.2MB/s                │
+│ 2. user_2129…mp4   18%   ✕           │
+│ ████░░░░░░░░░░░░░░░░░░░░░░           │
+│ 4.1/22.0MB · 1.1MB/s                 │
+└──────────────────────────────────────┘
 ```
 
-Click the pill again (or anywhere else) to collapse. The list stays visible even when all the
-videos are back on screen, so it works as a proper task monitor.
+- **✕ cancels** that download. A resumed (Range) download keeps whatever already landed on
+  disk, so cancelling at 90% isn't a total loss — click again to continue.
+- Speed is an EMA over ~0.5s samples, so it doesn't flicker with every chunk.
+- Click the pill again (or anywhere else) to collapse. The list stays visible even when all the
+  videos are back on screen, so it works as a proper task monitor.
+
+**Tasks are keyed by tweet, not by the button**, which is why they survive X's in-app navigation:
+scroll away, open another post, and the download continues while the pill shows its progress.
+Come back to the original tweet and the button re-attaches to the running task instead of starting
+a duplicate (clicking it just opens the list). A full page reload still loses them — they live in
+page memory, not on disk.
 
 Failures and exceptions use a separate banner: red border, ⚠, fixed at the top so a phone's bottom
 bar can't cover it, tap to dismiss.
