@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X · 视频一键下载（简易）
 // @namespace    local/x-video-dl
-// @version      1.11.0
+// @version      1.11.1
 // @description  在 X (Twitter) 网页视频左上角注入下载按钮，自动抓取最高码率 mp4
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -35,6 +35,10 @@
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const IS_TOUCH = (() => {
     try { return matchMedia('(pointer: coarse)').matches; } catch (_) { return false; }
+  })();
+  const VER = (() => {
+    try { return (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '?'; }
+    catch (_) { return '?'; }
   })();
   let DEBUG = false;
   try { DEBUG = localStorage.getItem('xvdDebug') === '1'; } catch (_) {}
@@ -1397,6 +1401,7 @@
     const r3 = makeRow(body, 'syndication');
     const r4 = makeRow(body, '本地状态');
     const r5 = makeRow(body, '页面数据');
+    const r6 = makeRow(body, '播放器');
 
     const addLine = (s) => diag.lines.push(s);
 
@@ -1461,9 +1466,13 @@
 
     // 4. 本地采集状态
     const nVideo = document.querySelectorAll('[data-testid="videoPlayer"] video, [data-testid="videoComponent"] video').length;
-    paintRow(r4, byTweet.size ? 'ok' : 'warn',
-      `缓存 ${byTweet.size} 条 · 命中 ${stats.hits} · 视频元素 ${nVideo}`);
-    addLine(`local: tweets=${byTweet.size} hits=${stats.hits} videos=${nVideo} id=${tweetId || '-'}`);
+    paintRow(r4, byTweet.size ? 'ok' : 'warn', `缓存 ${byTweet.size} 条 · 命中 ${stats.hits}`);
+    addLine(`local: tweets=${byTweet.size} hits=${stats.hits} id=${tweetId || '-'}`);
+
+    // 6. 播放器结构：判断按钮没出现是"没有 video 元素"还是"选择器没命中"
+    const nCont = document.querySelectorAll('[data-testid="videoPlayer"], [data-testid="videoComponent"]').length;
+    paintRow(r6, nVideo ? 'ok' : 'warn', `容器 ${nCont} · video ${nVideo}`);
+    addLine(`player: containers=${nCont} videos=${nVideo}`);
 
     // 5. 页面文本里到底有没有 mp4 链接（判断"抓不到"是数据缺失还是选择器问题）
     const pageUrls = fromRawText(document.documentElement.innerHTML);
@@ -1528,7 +1537,8 @@
     ].join(';');
     p.innerHTML = [
       '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">',
-      '<b style="font:600 13px system-ui,sans-serif">X 视频下载 · 网络自检</b>',
+      '<b style="font:600 13px system-ui,sans-serif">X 视频下载 · 网络自检</b>' +
+      '<span style="margin-left:6px;color:#8b98a5;font:11px system-ui,sans-serif">v' + VER + '</span>',
       '<span data-k="close" style="cursor:pointer;color:#8b98a5;padding:0 4px">✕</span>',
       '</div>',
       '<div data-k="body"></div>',
@@ -1600,11 +1610,32 @@
     'backdrop-filter:blur(4px)', 'transition:background .15s',
   ].join(';');
 
+  // 找播放器容器：优先官方 data-testid；同时兜住"X 改了 testid"的情况——
+  // 只要页面上有 <video>，就一定能挂上按钮，这是整个产品唯一的入口。
+  function playerTargets() {
+    const out = [];
+    const seen = new Set();
+
+    for (const c of document.querySelectorAll('[data-testid="videoPlayer"], [data-testid="videoComponent"]')) {
+      const v = c.querySelector('video');
+      if (v) seen.add(v);
+      out.push({ c, v });
+    }
+    for (const v of document.querySelectorAll('video')) {
+      if (seen.has(v)) continue;
+      const c = v.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"]') ||
+        v.parentElement;
+      if (c) out.push({ c, v });
+    }
+    return out;
+  }
+
   function inject() {
-    const players = document.querySelectorAll('[data-testid="videoPlayer"], [data-testid="videoComponent"]');
-    for (const player of players) {
+    const targets = playerTargets();
+    for (const { c: player } of targets) {
       if (player.dataset.xvdDone === '1') continue;
-      if (!player.querySelector('video')) continue;
+      // 只挂在推文里的视频上，避免给广告/推荐位加按钮
+      if (!tweetIdOf(player)) continue;
       player.dataset.xvdDone = '1';
       if (getComputedStyle(player).position === 'static') player.style.position = 'relative';
 

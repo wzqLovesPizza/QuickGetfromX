@@ -255,6 +255,10 @@ aria2c -c -x8 -s8 -o video.mp4 "<mp4 url>"
 | `syndication` | Fallback resolution channel; **200 does not mean data** (see below) | Transport failure is one thing, `tombstone` is another |
 | `local` | Cached tweet count, hit count, `<video>` elements on the page | Zero means the hook captured nothing |
 | `page` | Regex the DOM for `video.twimg.com` links, count distinct media ids | Zero means the data truly isn't in the page — no script can fix that; one id means the download path should work |
+| `player` | Count `data-testid` player containers and raw `<video>` elements | `0 / 0` means the player never rendered; a mismatch tells you X changed its markup |
+
+The panel header shows the running version — first thing to check when a report looks
+impossible, since a stale install explains a lot of them.
 
 **About that syndication 200**: this endpoint is the public embed channel X uses to render tweet
 cards on other sites, so 200 only means "request succeeded". For tweets flagged sensitive or
