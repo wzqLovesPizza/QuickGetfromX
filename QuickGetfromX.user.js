@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X · 视频一键下载（简易）
 // @namespace    local/x-video-dl
-// @version      1.12.1
+// @version      1.13.0
 // @description  在 X (Twitter) 网页视频左上角注入下载按钮，自动抓取最高码率 mp4
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -1775,11 +1775,44 @@
     }, 2000);
   }
 
+  // 详情页预取：进页面就把这条推文的地址备好（3KB JSON），点下载时无需等待
+  const prefetched = new Set();
+  let lastHref = location.href;
+
+  function maybePrefetch() {
+    const id = pageTweetId();
+    if (!id || byTweet.get(id) || prefetched.has(id)) return;
+    prefetched.add(id);
+    setTimeout(async () => {
+      if (byTweet.get(id)) return;
+      if (document.visibilityState !== 'visible') return;
+      tr('prefetch start ' + id);
+      try {
+        const vs = await viaSyndication(id);
+        if (vs && vs.length) {
+          registerGroup(id, vs, 'syndication-prefetch');
+          tr('prefetch ok ' + vs.length + ' variants');
+        } else {
+          tr('prefetch empty');
+        }
+      } catch (err) {
+        tr('prefetch failed ' + ((err && err.name) || '?'));
+      }
+    }, 900);
+  }
+
   function boot() {
     ensureAnimStyles();
     inject();
     setInterval(inject, 1000);
     setInterval(updateHud, 400);
+    maybePrefetch();
+    setInterval(() => {
+      if (location.href !== lastHref) {
+        lastHref = location.href;
+        maybePrefetch();
+      }
+    }, 1000);
     new MutationObserver(() => inject()).observe(document.body, { childList: true, subtree: true });
     [0, 400, 1200, 3000].forEach((d) => setTimeout(() => {
       const before = stats.hits;

@@ -185,6 +185,9 @@ The script tries these in order; the first hit wins:
 4. **Re-fetch the tweet's HTML** — regex out every `video.twimg.com` link (~127KB).
 
 On a tweet detail page the primary tweet's data never goes through XHR, so steps 2–4 do the work.
+To keep that from being a visible delay, opening a `/status/<id>` page triggers a **prefetch** after
+~0.9s: one 3KB syndication request, quietly cached, so clicking the button starts transferring
+immediately. It retries nothing and costs nothing if you never click.
 Steps 2 and 4 only accept a page when **exactly one media id** is present; with several (a thread
 full of video replies) the target is ambiguous and the script refuses to guess rather than grabbing
 the wrong video. The button shows `扫描` / `SYN` / `HTML` while it walks these paths.
