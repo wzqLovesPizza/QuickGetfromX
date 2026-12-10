@@ -176,14 +176,18 @@ The script tries these in order; the first hit wins:
 
 1. **Hook `fetch` / `XMLHttpRequest`** — walk every JSON response recursively and attach any node
    carrying `video_info.variants` to the nearest tweet `rest_id`. Most effective while scrolling a timeline.
-2. **Scan inline scripts** on first paint — the same JSON is sometimes embedded in the HTML.
+2. **Scan inline scripts** on first paint — first structurally, then by regex. This matters more than
+   it sounds: X often embeds the tweet payload **as an escaped JSON string** (`\"legacy\":…`) inside
+   another JSON blob, so `JSON.parse` succeeds but the walker never descends into a string. Regexing
+   the raw script text for `video.twimg.com` URL patterns is the only way through.
 3. **Syndication endpoint** — `cdn.syndication.twimg.com/tweet-result`, with a token derived from the
    tweet id. ~3KB, real bitrates, cheapest of the three.
 4. **Re-fetch the tweet's HTML** — regex out every `video.twimg.com` link (~127KB).
 
-When you land directly on a tweet's detail page, the primary tweet's data only exists in the
-server-rendered HTML and never went through XHR, so step 1 comes up empty and 2/3/4 do the work.
-The button briefly shows `SYN` or `HTML` so you can see which path was used.
+On a tweet detail page the primary tweet's data never goes through XHR, so steps 2–4 do the work.
+Steps 2 and 4 only accept a page when **exactly one media id** is present; with several (a thread
+full of video replies) the target is ambiguous and the script refuses to guess rather than grabbing
+the wrong video. The button shows `扫描` / `SYN` / `HTML` while it walks these paths.
 
 Downloads go through `GM_xmlhttpRequest` with `responseType: 'blob'` (small files) or a `fetch`
 stream into the File System Access API (large files); neither is affected by page CSP.
@@ -250,6 +254,7 @@ aria2c -c -x8 -s8 -o video.mp4 "<mp4 url>"
 | `video CDN` | `HEAD` against the last mp4 (no traffic cost) | Page works but the CDN doesn't → that domain isn't covered by your rules |
 | `syndication` | Fallback resolution channel; **200 does not mean data** (see below) | Transport failure is one thing, `tombstone` is another |
 | `local` | Cached tweet count, hit count, `<video>` elements on the page | Zero means the hook captured nothing |
+| `page` | Regex the DOM for `video.twimg.com` links, count distinct media ids | Zero means the data truly isn't in the page — no script can fix that; one id means the download path should work |
 
 **About that syndication 200**: this endpoint is the public embed channel X uses to render tweet
 cards on other sites, so 200 only means "request succeeded". For tweets flagged sensitive or

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X · 视频一键下载（简易）
 // @namespace    local/x-video-dl
-// @version      1.10.1
+// @version      1.11.0
 // @description  在 X (Twitter) 网页视频左上角注入下载按钮，自动抓取最高码率 mp4
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -157,15 +157,64 @@
   }
 
   // 首屏内嵌的 script 里可能就带着整条推文的 JSON
+  function registerGroup(tweetId, variants) {
+    if (!tweetId || !variants || !variants.length) return false;
+    const sig = sigOf(variants);
+    const list = byTweet.get(tweetId) || [];
+    if (!list.some((g) => sigOf(g) === sig)) list.push(variants);
+    byTweet.set(tweetId, list);
+    stats.hits++;
+    return true;
+  }
+
+  function mediaIdsOf(urls) {
+    const set = new Set();
+    for (const u of urls) {
+      const m = String(u).match(/video\.twimg\.com\/(?:amplify_video|ext_tw_video)\/(\d+)\//);
+      if (m) set.add(m[1]);
+    }
+    return set;
+  }
+
+  function pageTweetId() {
+    const m = (location.pathname || '').match(/\/status\/(\d+)/);
+    return m ? m[1] : null;
+  }
+
+  /**
+   * 直接对文本做正则扫描。
+   * 首屏数据经常被塞进 JSON 字符串里（`\"legacy\":...`），JSON.parse 之后
+   * walk() 走不进字符串节点，拿不到 video_info —— 这里绕开结构，直接捞链接。
+   * 只在"整页只有一个视频"时归档，避免把评论区/引用的视频误认成主推文。
+   */
+  function scanTextForPageVideo(text, quiet) {
+    const id = pageTweetId();
+    if (!id || !text || text.indexOf('video.twimg.com') === -1) return 0;
+    const urls = fromRawText(text);
+    if (!urls.length) return 0;
+    const ids = mediaIdsOf(urls);
+    if (ids.size !== 1) {
+      if (!quiet) log('scanText: ambiguous media ids', ids.size);
+      return 0;
+    }
+    registerGroup(id, variantsFromUrls(urls));
+    return urls.length;
+  }
+
   function scanInlineScripts() {
     const scripts = document.querySelectorAll('script:not([src])');
+    let found = 0;
     for (const sc of scripts) {
       const t = sc.textContent;
-      if (!t || t.length < 500 || t.indexOf('video_info') === -1) continue;
-      const a = t.indexOf('{');
-      const b = t.lastIndexOf('}');
-      if (a >= 0 && b > a) scanPayload(t.slice(a, b + 1));
+      if (!t || t.length < 500) continue;
+      if (t.indexOf('video_info') !== -1) {
+        const a = t.indexOf('{');
+        const b = t.lastIndexOf('}');
+        if (a >= 0 && b > a) scanPayload(t.slice(a, b + 1));
+      }
+      if (t.indexOf('video.twimg.com') !== -1) found += scanTextForPageVideo(t, true);
     }
+    if (found) log('inline scripts gave', found, 'urls');
   }
 
   async function viaHtml(tweetId) {
@@ -269,6 +318,10 @@
     // 2) 内嵌 script
     scanInlineScripts();
     if (byTweet.get(tweetId)) return byTweet.get(tweetId);
+    // 2.5) 整页文本（有些 payload 藏在属性里，不在 script 里）
+    btn.textContent = '扫描';
+    if (scanTextForPageVideo(document.documentElement.innerHTML, true) &&
+        byTweet.get(tweetId)) return byTweet.get(tweetId);
     // 3) syndication 接口：3KB JSON，带真实 bitrate，最轻
     btn.textContent = 'SYN';
     const synVariants = await viaSyndication(tweetId);
@@ -1343,6 +1396,7 @@
     const r2 = makeRow(body, 'video CDN');
     const r3 = makeRow(body, 'syndication');
     const r4 = makeRow(body, '本地状态');
+    const r5 = makeRow(body, '页面数据');
 
     const addLine = (s) => diag.lines.push(s);
 
@@ -1410,6 +1464,18 @@
     paintRow(r4, byTweet.size ? 'ok' : 'warn',
       `缓存 ${byTweet.size} 条 · 命中 ${stats.hits} · 视频元素 ${nVideo}`);
     addLine(`local: tweets=${byTweet.size} hits=${stats.hits} videos=${nVideo} id=${tweetId || '-'}`);
+
+    // 5. 页面文本里到底有没有 mp4 链接（判断"抓不到"是数据缺失还是选择器问题）
+    const pageUrls = fromRawText(document.documentElement.innerHTML);
+    const pageIds = mediaIdsOf(pageUrls);
+    if (pageUrls.length) {
+      paintRow(r5, pageIds.size === 1 ? 'ok' : 'warn',
+        `媒体 ${pageIds.size} 个 · 链接 ${pageUrls.length} 条`);
+      addLine(`page: mediaIds=${pageIds.size} urls=${pageUrls.length}`);
+    } else {
+      paintRow(r5, 'bad', '页面里没有视频链接');
+      addLine('page: no video urls in DOM');
+    }
 
     // 保存目录状态也进报告，方便排查"每次都要重选"这类问题
     const dst = await readDirState();
