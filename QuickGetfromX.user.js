@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X · 视频一键下载（简易）
 // @namespace    local/x-video-dl
-// @version      1.11.1
+// @version      1.12.0
 // @description  在 X (Twitter) 网页视频左上角注入下载按钮，自动抓取最高码率 mp4
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -45,7 +45,18 @@
   const log = (...a) => { if (DEBUG) console.log('[XVD]', ...a); };
 
   const byTweet = new Map(); // tweetId -> [ variants[], ... ]  一条推文可有多段视频
-  const stats = { payloads: 0, hits: 0 };
+  const stats = { payloads: 0, hits: 0, paths: {} };
+  const trace = [];                    // 最近 60 条断点日志，随报告一起导出
+  const bySource = new Map();          // tweetId -> Set(来源)
+
+  function bumpPath(k) { stats.paths[k] = (stats.paths[k] || 0) + 1; }
+
+  function tr(msg) {
+    const t = new Date().toISOString().slice(11, 23);
+    trace.push(t + '  ' + msg);
+    if (trace.length > 60) trace.shift();
+    if (DEBUG) console.log('[XVD]', msg);
+  }
   const sigOf = (vs) => vs.map((v) => v.url).sort().join('|');
 
   /* ================= 取地址：路径 1，hook API ================= */
@@ -57,7 +68,7 @@
       (n.legacy.extended_entities !== undefined || n.legacy.full_text !== undefined);
   }
 
-  function walk(node, ctx, budget) {
+  function walk(node, ctx, budget, source) {
     if (!node || typeof node !== 'object') return;
     if (budget.left-- <= 0) return;
 
@@ -67,28 +78,23 @@
     const vi = node.video_info;
     if (vi && Array.isArray(vi.variants) && vi.variants.length) {
       stats.hits++;
-      if (cur) {
-        const sig = sigOf(vi.variants);
-        const list = byTweet.get(cur) || [];
-        // 同一条推文会在时间线、详情页、刷新里重复出现，按 variant 集合去重
-        if (!list.some((g) => sigOf(g) === sig)) list.push(vi.variants);
-        byTweet.set(cur, list);
-      }
+      if (cur) registerGroup(cur, vi.variants, source || 'hook');
+      else bumpPath('hook-no-id');
     }
 
     for (const k in node) {
       const v = node[k];
-      if (v && typeof v === 'object') walk(v, cur, budget);
+      if (v && typeof v === 'object') walk(v, cur, budget, source);
     }
   }
 
-  function scanPayload(text) {
+  function scanPayload(text, source) {
     if (!text || text.length < 200) return;
     if (text.indexOf('video_info') === -1) return; // 绝大多数响应没有视频，直接跳过
     let data;
     try { data = JSON.parse(text); } catch (_) { return; }
     stats.payloads++;
-    walk(data, null, { left: 200000 });
+    walk(data, null, { left: 200000 }, source || 'hook');
   }
 
   try {
@@ -161,13 +167,22 @@
   }
 
   // 首屏内嵌的 script 里可能就带着整条推文的 JSON
-  function registerGroup(tweetId, variants) {
+  function registerGroup(tweetId, variants, source) {
     if (!tweetId || !variants || !variants.length) return false;
     const sig = sigOf(variants);
     const list = byTweet.get(tweetId) || [];
-    if (!list.some((g) => sigOf(g) === sig)) list.push(variants);
+    const fresh = !list.some((g) => sigOf(g) === sig);
+    if (fresh) list.push(variants);
     byTweet.set(tweetId, list);
     stats.hits++;
+    if (source) {
+      const set = bySource.get(tweetId) || new Set();
+      set.add(source);
+      bySource.set(tweetId, set);
+      if (fresh) bumpPath(source);
+      tr('capture ' + source + ' -> ' + variants.length + ' variants (media ' +
+        [...mediaIdsOf(variants.map((v) => v.url))].join(',') + ')');
+    }
     return true;
   }
 
@@ -191,7 +206,7 @@
    * walk() 走不进字符串节点，拿不到 video_info —— 这里绕开结构，直接捞链接。
    * 只在"整页只有一个视频"时归档，避免把评论区/引用的视频误认成主推文。
    */
-  function scanTextForPageVideo(text, quiet) {
+  function scanTextForPageVideo(text, quiet, source) {
     const id = pageTweetId();
     if (!id || !text || text.indexOf('video.twimg.com') === -1) return 0;
     const urls = fromRawText(text);
@@ -201,7 +216,7 @@
       if (!quiet) log('scanText: ambiguous media ids', ids.size);
       return 0;
     }
-    registerGroup(id, variantsFromUrls(urls));
+    registerGroup(id, variantsFromUrls(urls), source || 'page-text');
     return urls.length;
   }
 
@@ -214,9 +229,9 @@
       if (t.indexOf('video_info') !== -1) {
         const a = t.indexOf('{');
         const b = t.lastIndexOf('}');
-        if (a >= 0 && b > a) scanPayload(t.slice(a, b + 1));
+        if (a >= 0 && b > a) scanPayload(t.slice(a, b + 1), 'script-json');
       }
-      if (t.indexOf('video.twimg.com') !== -1) found += scanTextForPageVideo(t, true);
+      if (t.indexOf('video.twimg.com') !== -1) found += scanTextForPageVideo(t, true, 'script-regex');
     }
     if (found) log('inline scripts gave', found, 'urls');
   }
@@ -313,33 +328,47 @@
   }
 
   async function resolveGroups(tweetId, btn) {
+    const hit = () => (byTweet.get(tweetId) || []);
+    tr('resolve start id=' + tweetId + ' cached=' + hit().length);
+
     // 1) API 钩子（最多等 4 秒）
     for (let i = 0; i < 20; i++) {
-      const got = byTweet.get(tweetId);
-      if (got && got.length) return got;
+      if (hit().length) { tr('step1 hook hit'); return hit(); }
       await sleep(200);
     }
+    tr('step1 hook empty (payloads=' + stats.payloads + ')');
+
     // 2) 内嵌 script
+    const before = stats.hits;
     scanInlineScripts();
-    if (byTweet.get(tweetId)) return byTweet.get(tweetId);
+    tr('step2 script scan hits+' + (stats.hits - before) + ' cached=' + hit().length);
+    if (hit().length) return hit();
+
     // 2.5) 整页文本（有些 payload 藏在属性里，不在 script 里）
     btn.textContent = '扫描';
-    if (scanTextForPageVideo(document.documentElement.innerHTML, true) &&
-        byTweet.get(tweetId)) return byTweet.get(tweetId);
+    const nUrls = scanTextForPageVideo(document.documentElement.innerHTML, true, 'doc-text');
+    tr('step2.5 doc scan urls=' + nUrls + ' cached=' + hit().length);
+    if (nUrls && hit().length) return hit();
+
     // 3) syndication 接口：3KB JSON，带真实 bitrate，最轻
     btn.textContent = 'SYN';
     const synVariants = await viaSyndication(tweetId);
+    tr('step3 syndication variants=' + (synVariants ? synVariants.length : 0));
     if (synVariants) {
-      byTweet.set(tweetId, [synVariants]);
-      return byTweet.get(tweetId);
+      registerGroup(tweetId, synVariants, 'syndication');
+      return hit();
     }
+
     // 4) 重新抓一次详情页 HTML（127KB 左右，正则兜底）
     btn.textContent = 'HTML';
     const htmlVariants = await viaHtml(tweetId);
+    tr('step4 html variants=' + (htmlVariants ? htmlVariants.length : 0));
     if (htmlVariants) {
-      byTweet.set(tweetId, [htmlVariants]);
-      return byTweet.get(tweetId);
+      registerGroup(tweetId, htmlVariants, 'page-html');
+      return hit();
     }
+
+    tr('resolve fail');
     return null;
   }
 
@@ -765,6 +794,7 @@
     t.total = grand;
     t.done = start;
 
+    tr('stream start=' + start + ' total=' + grand + ' append=' + append);
     const writable = await handle.createWritable(append ? { keepExistingData: true } : undefined);
     if (append) await writable.seek(start);
 
@@ -815,6 +845,7 @@
     const fin = await handle.getFile();
     const sizeMb = (fin.size / 1048576).toFixed(1);
     t.done = fin.size;
+    tr('stream committed size=' + fin.size + ' expected=' + grand + ' failed=' + (failed ? ((failed && failed.name) || 'err') : 'no'));
 
     if (t.cancelled) {
       setText(t, '✕');
@@ -1065,6 +1096,7 @@
     if (t.cancelled) return;
     const big = !!(meta && meta.size >= STREAM_MIN);
     if (meta && meta.size) t.total = meta.size;
+    tr('mode dir=' + (dir ? 'yes' : 'no') + ' big=' + big + ' bytes=' + ((meta && meta.size) || 0));
 
     // 1) 指定过文件夹 → 直接写进去（任意大小，免弹窗、可续传）
     if (dir) {
@@ -1208,6 +1240,7 @@
       toastError('没找到推文 ID');
       return;
     }
+    tr('click id=' + tweetId + ' cached=' + (byTweet.get(tweetId) || []).length);
     log('click', tweetId, 'cached:', byTweet.size);
 
     // 目录权限要在用户手势内补，所以放在最前面（刷新后权限会被降级成 prompt）
@@ -1231,6 +1264,8 @@
 
     const handle = handleOf(btn);
     const picks = groups.map(pickBest).filter(Boolean);
+    tr('picks=' + picks.length + ' kinds=' + picks.map((x) => x.kind).join(',') +
+      ' cachedMp4=' + (picks.some((x) => x.kind === 'mp4') ? 'yes' : 'no'));
     if (!picks.length) {
       btn.textContent = '⬇';
       btn.disabled = false;
@@ -1271,6 +1306,7 @@
         continue;
       }
       const name = (handle ? handle + '_' : '') + tweetId + suffix + '.mp4';
+      tr('download start ' + name + ' size=' + (p.kind === 'mp4' ? 'mp4' : 'hls'));
       const t = startTask(tweetId, i, name, btn);
       setText(t, '…');
       await downloadOne(p, name, t, dir);
@@ -1400,8 +1436,9 @@
     const r2 = makeRow(body, 'video CDN');
     const r3 = makeRow(body, 'syndication');
     const r4 = makeRow(body, '本地状态');
-    const r5 = makeRow(body, '页面数据');
-    const r6 = makeRow(body, '播放器');
+    const r5 = makeRow(body, '采集来源');
+    const r6 = makeRow(body, '页面快照');
+    const r7 = makeRow(body, '播放器');
 
     const addLine = (s) => diag.lines.push(s);
 
@@ -1466,25 +1503,37 @@
 
     // 4. 本地采集状态
     const nVideo = document.querySelectorAll('[data-testid="videoPlayer"] video, [data-testid="videoComponent"] video').length;
-    paintRow(r4, byTweet.size ? 'ok' : 'warn', `缓存 ${byTweet.size} 条 · 命中 ${stats.hits}`);
-    addLine(`local: tweets=${byTweet.size} hits=${stats.hits} id=${tweetId || '-'}`);
+    const mine = tweetId ? (byTweet.get(tweetId) || []) : [];
+    const srcs = tweetId ? [...(bySource.get(tweetId) || [])] : [];
+    paintRow(r4, mine.length ? 'ok' : 'warn',
+      `本推文 ${mine.length} 组 · 全局缓存 ${byTweet.size}`);
+    addLine(`local: mine=${mine.length} tweets=${byTweet.size} hits=${stats.hits} id=${tweetId || '-'}`);
 
-    // 6. 播放器结构：判断按钮没出现是"没有 video 元素"还是"选择器没命中"
-    const nCont = document.querySelectorAll('[data-testid="videoPlayer"], [data-testid="videoComponent"]').length;
-    paintRow(r6, nVideo ? 'ok' : 'warn', `容器 ${nCont} · video ${nVideo}`);
-    addLine(`player: containers=${nCont} videos=${nVideo}`);
+    // 5. 采集来源：数据是从哪条路进来的（这才是"能不能下"的判据）
+    if (srcs.length) {
+      paintRow(r5, 'ok', srcs.join(' + '));
+      addLine(`sources: ${srcs.join(',')}`);
+    } else {
+      paintRow(r5, 'warn', mine.length ? '已缓存（来源未记录）' : '尚未采集');
+      addLine('sources: (none)');
+    }
 
-    // 5. 页面文本里到底有没有 mp4 链接（判断"抓不到"是数据缺失还是选择器问题）
+    // 6. 页面快照：只代表"此刻 DOM 里有什么"，X 渲染后常把首屏 payload 清掉
     const pageUrls = fromRawText(document.documentElement.innerHTML);
     const pageIds = mediaIdsOf(pageUrls);
     if (pageUrls.length) {
-      paintRow(r5, pageIds.size === 1 ? 'ok' : 'warn',
-        `媒体 ${pageIds.size} 个 · 链接 ${pageUrls.length} 条`);
-      addLine(`page: mediaIds=${pageIds.size} urls=${pageUrls.length}`);
+      paintRow(r6, pageIds.size === 1 ? 'ok' : 'warn',
+        `链接 ${pageUrls.length} 条 · 媒体 ${pageIds.size} 个`);
+      addLine(`snapshot: urls=${pageUrls.length} mediaIds=${pageIds.size}`);
     } else {
-      paintRow(r5, 'bad', '页面里没有视频链接');
-      addLine('page: no video urls in DOM');
+      paintRow(r6, mine.length ? 'ok' : 'warn', '当前 DOM 无链接（渲染后常见）');
+      addLine('snapshot: no urls in DOM');
     }
+
+    // 7. 播放器结构
+    const nCont = document.querySelectorAll('[data-testid="videoPlayer"], [data-testid="videoComponent"]').length;
+    paintRow(r7, nVideo ? 'ok' : 'warn', `容器 ${nCont} · video ${nVideo}`);
+    addLine(`player: containers=${nCont} videos=${nVideo}`);
 
     // 保存目录状态也进报告，方便排查"每次都要重选"这类问题
     const dst = await readDirState();
@@ -1498,6 +1547,9 @@
     } else if (!c2.ok) {
       msg = '页面正常但视频 CDN 不通 → 多半是规则模式没覆盖 video.twimg.com，切全局试试';
       color = WARN_C;
+    } else if (mine.length) {
+      msg = '这条已采集到数据（' + (srcs.join('+') || '来源未记录') + '），按钮可直接下载；快照为空是 X 渲染后清掉 payload 所致';
+      color = OK_C;
     } else if (!cachedMp4) {
       msg = 'CDN 通，但缓存里还没有视频链接 → 先打开带视频的推文，再点下载';
       color = WARN_C;
@@ -1564,7 +1616,10 @@
     p.querySelector('[data-k="close"]').onclick = () => { p.remove(); diag.panel = null; };
     p.querySelector('[data-k="rerun"]').onclick = () => runDiag();
     p.querySelector('[data-k="copy"]').onclick = () => {
-      const txt = 'X视频下载自检 ' + new Date().toISOString() + '\n' + diag.lines.join('\n');
+      const txt = 'X视频下载自检 v' + VER + ' ' + new Date().toISOString() + '\n' +
+        diag.lines.join('\n') +
+        '\n--- paths ---\n' + JSON.stringify(stats.paths) +
+        '\n--- trace ---\n' + trace.join('\n');
       try { GM_setClipboard(txt, 'text'); } catch (_) { try { navigator.clipboard.writeText(txt); } catch (__) {} }
       toast('报告已复制');
     };

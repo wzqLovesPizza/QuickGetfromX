@@ -253,12 +253,18 @@ aria2c -c -x8 -s8 -o video.mp4 "<mp4 url>"
 | `x.com` | Same-origin `robots.txt` over the browser's real network path | The proxy/VPN is down, or a rule sends `x.com` direct |
 | `video CDN` | `HEAD` against the last mp4 (no traffic cost) | Page works but the CDN doesn't → that domain isn't covered by your rules |
 | `syndication` | Fallback resolution channel; **200 does not mean data** (see below) | Transport failure is one thing, `tombstone` is another |
-| `local` | Cached tweet count, hit count, `<video>` elements on the page | Zero means the hook captured nothing |
-| `page` | Regex the DOM for `video.twimg.com` links, count distinct media ids | Zero means the data truly isn't in the page — no script can fix that; one id means the download path should work |
-| `player` | Count `data-testid` player containers and raw `<video>` elements | `0 / 0` means the player never rendered; a mismatch tells you X changed its markup |
+| `local` | Groups cached for *this* tweet, plus the global cache size | Zero for this tweet means nothing was captured yet |
+| `sources` | Which path produced the data: `hook` / `script-json` / `script-regex` / `doc-text` / `syndication` / `page-html` | Empty means no path has succeeded |
+| `snapshot` | Regex the *current* DOM for `video.twimg.com` links | **Not a failure signal.** X removes the first-paint payload after hydrating, so this is often empty on a page that works fine |
+| `player` | `data-testid` containers and raw `<video>` counts | `0 / 0` means the player never rendered at this moment |
 
-The panel header shows the running version — first thing to check when a report looks
-impossible, since a stale install explains a lot of them.
+The header shows the running version — check it first, because a stale install explains
+a lot of "impossible" reports.
+
+**"Copy report" includes a trace**, not just the summary: the last 60 timestamped steps
+(click → each resolution attempt with its hit counts → chosen URL → transfer mode → resume
+offset → commit size). When something fails, that's what to send — it says which step broke
+rather than which symptom showed.
 
 **About that syndication 200**: this endpoint is the public embed channel X uses to render tweet
 cards on other sites, so 200 only means "request succeeded". For tweets flagged sensitive or
