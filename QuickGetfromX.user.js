@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X · 视频一键下载（简易）
 // @namespace    local/x-video-dl
-// @version      1.12.0
+// @version      1.12.1
 // @description  在 X (Twitter) 网页视频左上角注入下载按钮，自动抓取最高码率 mp4
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -220,12 +220,16 @@
     return urls.length;
   }
 
+  const scannedLen = new WeakMap();   // 同一段脚本内容没变就不重复扫
+
   function scanInlineScripts() {
     const scripts = document.querySelectorAll('script:not([src])');
     let found = 0;
     for (const sc of scripts) {
       const t = sc.textContent;
       if (!t || t.length < 500) continue;
+      if (scannedLen.get(sc) === t.length) continue;
+      scannedLen.set(sc, t.length);
       if (t.indexOf('video_info') !== -1) {
         const a = t.indexOf('{');
         const b = t.lastIndexOf('}');
@@ -329,11 +333,16 @@
 
   async function resolveGroups(tweetId, btn) {
     const hit = () => (byTweet.get(tweetId) || []);
-    tr('resolve start id=' + tweetId + ' cached=' + hit().length);
+    const payloads0 = stats.payloads;
+    tr('resolve start id=' + tweetId + ' cached=' + hit().length + ' payloads0=' + payloads0);
 
-    // 1) API 钩子（最多等 4 秒）
+    // 1) API 钩子（最多等 4 秒；这期间一个新响应都没有就早点放弃）
     for (let i = 0; i < 20; i++) {
-      if (hit().length) { tr('step1 hook hit'); return hit(); }
+      if (hit().length) { tr('step1 hook hit (after ' + (i * 200) + 'ms)'); return hit(); }
+      if (i >= 2 && stats.payloads === payloads0) {
+        tr('step1 skip after 600ms: no new responses seen (SSR / cached page?)');
+        break;
+      }
       await sleep(200);
     }
     tr('step1 hook empty (payloads=' + stats.payloads + ')');
@@ -1772,7 +1781,12 @@
     setInterval(inject, 1000);
     setInterval(updateHud, 400);
     new MutationObserver(() => inject()).observe(document.body, { childList: true, subtree: true });
-    setTimeout(() => { scanInlineScripts(); log('boot done, tweets:', byTweet.size); }, 1500);
+    [0, 400, 1200, 3000].forEach((d) => setTimeout(() => {
+      const before = stats.hits;
+      scanInlineScripts();
+      if (stats.hits !== before) tr('boot scan@' + d + 'ms hits+' + (stats.hits - before));
+    }, d));
+    setTimeout(() => log('boot done, tweets:', byTweet.size), 1500);
     maybeShowTouchTip();
   }
 
